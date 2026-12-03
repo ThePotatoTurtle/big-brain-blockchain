@@ -19,7 +19,19 @@ interface ReceiptItem {
   unitPrice: string;
   totalPrice: string;
   assignedUserIds: number[];
+  /** Fields the scanner couldn't read reliably: blank and outlined until edited. */
+  unclear?: UnclearItemField[];
+  /** The scanner's hint for those fields, e.g. "price is 19.50 or 10.50". */
+  unclearNote?: string;
 }
+
+type UnclearItemField = "description" | "quantity" | "totalPrice";
+
+const UNCLEAR_FIELD_LABELS: Record<UnclearItemField, string> = {
+  description: "name",
+  quantity: "quantity",
+  totalPrice: "price",
+};
 
 interface PayerEntry {
   id: string;
@@ -131,6 +143,15 @@ export default function ReceiptForm({
 
   // Items
   const [items, setItems] = useState<ReceiptItem[]>([]);
+  // Header fields (restaurant name, date) the scanner couldn't read
+  const [unclearHeader, setUnclearHeader] = useState<{ fields: ("item" | "date")[]; note: string }>({
+    fields: [],
+    note: "",
+  });
+  const clearHeaderFlag = (field: "item" | "date") =>
+    setUnclearHeader((h) =>
+      h.fields.includes(field) ? { ...h, fields: h.fields.filter((f) => f !== field) } : h
+    );
 
   // Computed shares
   const totalCents = toMinor(totalAmount);
@@ -173,6 +194,28 @@ export default function ReceiptForm({
     !!trip ||
     computedShares.some((s) => !payerUserIds.has(s.userId));
 
+  // What the scanner left blank and the person hasn't filled in yet
+  const unclearList = [
+    ...unclearHeader.fields.map((f) => ({
+      label: f === "date" ? "Date" : "Restaurant name",
+      note: unclearHeader.note,
+    })),
+    ...items.flatMap((it, i) =>
+      it.unclear?.length
+        ? [
+            {
+              label: `Item ${i + 1}${it.description ? ` (${it.description})` : ""}: ${it.unclear
+                .map((f) => UNCLEAR_FIELD_LABELS[f])
+                .join(", ")}`,
+              note: it.unclearNote ?? "",
+            },
+          ]
+        : []
+    ),
+  ];
+  // A blank price would silently count as zero, so it has to be filled in
+  const priceStillUnclear = items.some((it) => it.unclear?.includes("totalPrice"));
+
   const canSubmit =
     phase === "edit" &&
     item.trim() !== "" &&
@@ -184,6 +227,7 @@ export default function ReceiptForm({
     assignedItemCount > 0 &&
     hasOtherThanPayer &&
     sharesMatch &&
+    !priceStillUnclear &&
     (!trip || category !== "");
 
   // Drag state
@@ -263,23 +307,52 @@ export default function ReceiptForm({
 
       const data = await res.json();
 
-      // Populate fields from OCR
-      if (data.supplierName) setItem(data.supplierName);
-      if (data.date) setDate(data.date);
+      // Populate fields from OCR. Anything the scanner flagged as unclear is
+      // left blank for the person to fill in rather than guessed.
+      const headerFlags: string[] = data.unclearFields ?? [];
+      const headerUnclear: ("item" | "date")[] = [];
+      if (headerFlags.includes("supplierName")) headerUnclear.push("item");
+      else if (data.supplierName) setItem(data.supplierName);
+      if (headerFlags.includes("date")) {
+        headerUnclear.push("date");
+        setDate("");
+      } else if (data.date) setDate(data.date);
+      setUnclearHeader({ fields: headerUnclear, note: data.unclearNote ?? "" });
       // Don't auto-fill total — receipts don't include tip
 
       // Populate items
       const scannedItems: ReceiptItem[] = (data.lineItems ?? []).map(
-        (li: { description: string; quantity: number; unitPrice: number | null; totalAmount: number | null }) => {
+        (li: {
+          description: string | null;
+          quantity: number | null;
+          unitPrice: number | null;
+          totalAmount: number | null;
+          unclearFields?: string[];
+          unclearNote?: string | null;
+        }) => {
+          const flagged = li.unclearFields ?? [];
+          const qtyUnclear = flagged.includes("quantity");
+          const priceUnclear = flagged.includes("totalAmount") || flagged.includes("unitPrice");
           const qty = li.quantity || 1;
-          const total = li.totalAmount ?? (li.unitPrice ? li.unitPrice * qty : 0);
-          const unit = li.unitPrice ?? (total / qty);
+          // With the quantity unknown, a total can't be derived from the unit price or vice versa
+          const total: number | null =
+            li.totalAmount ?? (li.unitPrice != null && !qtyUnclear ? li.unitPrice * qty : priceUnclear ? null : 0);
+          const unit: number | null =
+            li.unitPrice ?? (total != null && !qtyUnclear ? total / qty : null);
+
+          const unclear: UnclearItemField[] = [];
+          if (flagged.includes("description")) unclear.push("description");
+          if (qtyUnclear) unclear.push("quantity");
+          if (total == null) unclear.push("totalPrice");
+
           return {
-            description: li.description || "Item",
+            description: flagged.includes("description") ? "" : li.description || "Item",
             quantity: qty,
-            unitPrice: unit.toFixed(2),
-            totalPrice: total.toFixed(2),
+            unitPrice: unit != null ? unit.toFixed(2) : "",
+            totalPrice: total != null ? total.toFixed(2) : "",
             assignedUserIds: [],
+            unclear,
+            unclearNote: unclear.length > 0 ? (li.unclearNote ?? "") : "",
           };
         }
       );
@@ -314,14 +387,23 @@ export default function ReceiptForm({
       prev.map((it, i) => {
         if (i !== idx) return it;
         const updated = { ...it, ...patch };
-        // Auto-compute totalPrice from qty * unit if unitPrice changed or qty changed
-        if (("unitPrice" in patch || "quantity" in patch) && !("totalPrice" in patch)) {
+        // Editing a field the scanner flagged resolves that flag
+        const stillUnclear = (it.unclear ?? []).filter((f) => !(f in patch));
+        updated.unclear = stillUnclear;
+        // Auto-compute totalPrice from qty * unit if unitPrice changed or qty changed.
+        // Skipped while the quantity is still unknown, so a known total isn't overwritten.
+        if (
+          ("unitPrice" in patch || "quantity" in patch) &&
+          !("totalPrice" in patch) &&
+          !stillUnclear.includes("quantity")
+        ) {
           const unit = toMinor(updated.unitPrice);
           const total = unit * updated.quantity;
           if (unit > 0) {
             updated.totalPrice = (total / Math.pow(10, currencyDef.decimals)).toFixed(
               currencyDef.decimals
             );
+            updated.unclear = stillUnclear.filter((f) => f !== "totalPrice");
           }
         }
         return updated;
@@ -473,6 +555,7 @@ export default function ReceiptForm({
     setTotalAmount("");
     setPayers([{ id: `payer-${payerIdCounter++}`, userId: 0, amount: "" }]);
     setItems([]);
+    setUnclearHeader({ fields: [], note: "" });
     setCategory("");
     setMethod("");
     setMethodOther("");
@@ -587,6 +670,30 @@ export default function ReceiptForm({
             </div>
           )}
 
+          {/* Fields the scanner couldn't read reliably */}
+          {unclearList.length > 0 && (
+            <div className="bg-amber-500/10 border border-amber-500/40 rounded-lg px-3 py-2 space-y-1">
+              <p className="text-sm text-amber-400 font-medium">
+                {unclearList.length === 1
+                  ? "1 field needs your input"
+                  : `${unclearList.length} fields need your input`}
+              </p>
+              <p className="text-xs text-muted">
+                The scanner couldn&apos;t read {unclearList.length === 1 ? "it" : "them"} reliably, so{" "}
+                {unclearList.length === 1 ? "it's" : "they're"} left blank and outlined below. Everything
+                else was read with confidence.
+              </p>
+              <ul className="text-xs text-foreground space-y-0.5 pt-0.5">
+                {unclearList.map((u, i) => (
+                  <li key={i}>
+                    {u.label}
+                    {u.note && <span className="text-muted"> ({u.note})</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {/* Basic info */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="min-w-0">
@@ -594,8 +701,13 @@ export default function ReceiptForm({
               <input
                 type="date"
                 value={date}
-                onChange={(e) => setDate(e.target.value)}
-                className="w-full max-w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent appearance-none"
+                onChange={(e) => {
+                  setDate(e.target.value);
+                  clearHeaderFlag("date");
+                }}
+                className={`w-full max-w-full bg-background border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent appearance-none ${
+                  unclearHeader.fields.includes("date") ? "border-amber-500" : "border-border"
+                }`}
               />
             </div>
             <div>
@@ -605,9 +717,14 @@ export default function ReceiptForm({
               <input
                 type="text"
                 value={item}
-                onChange={(e) => setItem(e.target.value)}
+                onChange={(e) => {
+                  setItem(e.target.value);
+                  clearHeaderFlag("item");
+                }}
                 placeholder="Restaurant name..."
-                className="w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent"
+                className={`w-full bg-background border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent ${
+                  unclearHeader.fields.includes("item") ? "border-amber-500" : "border-border"
+                }`}
               />
             </div>
           </div>
@@ -1076,6 +1193,11 @@ function ReceiptItemRow({
         ? "All"
         : assignedNames.join(", ");
 
+  // Outline the fields the scanner left blank until the person fills them in
+  const unclear = item.unclear ?? [];
+  const borderFor = (field: UnclearItemField) =>
+    unclear.includes(field) ? "border-amber-500" : "border-border";
+
   return (
     <div className="bg-background rounded-lg p-3 space-y-2">
       {/* Row 1: description + remove */}
@@ -1085,7 +1207,7 @@ function ReceiptItemRow({
           value={item.description}
           onChange={(e) => onUpdate({ description: e.target.value })}
           placeholder="Item name"
-          className="flex-1 bg-card border border-border rounded-md px-2 py-1.5 text-sm focus:outline-none focus:border-accent"
+          className={`flex-1 bg-card border ${borderFor("description")} rounded-md px-2 py-1.5 text-sm focus:outline-none focus:border-accent`}
         />
         <button
           onClick={onRemove}
@@ -1100,11 +1222,12 @@ function ReceiptItemRow({
         <input
           type="number"
           min={1}
-          value={item.quantity}
+          value={unclear.includes("quantity") ? "" : item.quantity}
+          placeholder="?"
           onChange={(e) =>
             onUpdate({ quantity: Math.max(1, parseInt(e.target.value) || 1) })
           }
-          className="w-12 bg-card border border-border rounded-md px-1.5 py-1.5 text-xs text-center focus:outline-none focus:border-accent"
+          className={`w-12 bg-card border ${borderFor("quantity")} rounded-md px-1.5 py-1.5 text-xs text-center focus:outline-none focus:border-accent`}
         />
         <span className="text-muted">&times;</span>
         <div className="relative flex-1">
@@ -1131,10 +1254,16 @@ function ReceiptItemRow({
             value={item.totalPrice}
             onChange={(e) => onUpdate({ totalPrice: e.target.value })}
             placeholder="0.00"
-            className="w-full bg-card border border-border rounded-md pl-4 pr-1.5 py-1.5 text-xs focus:outline-none focus:border-accent"
+            className={`w-full bg-card border ${borderFor("totalPrice")} rounded-md pl-4 pr-1.5 py-1.5 text-xs focus:outline-none focus:border-accent`}
           />
         </div>
       </div>
+      {unclear.length > 0 && (
+        <p className="text-[11px] text-amber-400">
+          Couldn&apos;t read the {unclear.map((f) => UNCLEAR_FIELD_LABELS[f]).join(" or ")}
+          {item.unclearNote ? `: ${item.unclearNote}` : ""}
+        </p>
+      )}
 
       {/* Row 3: person multi-select */}
       <div ref={dropdownRef} className="relative">

@@ -117,8 +117,9 @@ Examples that are NOT restaurant mode — use "standard":
   - "lunch 40, I paid" (a meal)
   - "Andy owes 20 and Calvin owes 30 of the 50 dinner" (explicit shares that already sum to the total — that is splitMode "explicit", NOT restaurant)
   - anything where the per-person amounts already add up to the stated total
+  - "mine was 22 and Calvin's was 38 pre-tax, came to 60" (22 + 38 = 60, so there is no tax/tip gap to spread, whatever the wording says)
 
-The distinguishing test: in restaurant mode the per-person amounts must sum to LESS than the total, with the gap being tax/tip. If they sum to the total, it is standard/explicit. Being food, a restaurant, or a bar is NOT sufficient. **When in any doubt, use "standard".**
+The distinguishing test: in restaurant mode the per-person amounts must sum to LESS than the total, with the gap being tax/tip. Add the per-person amounts up before deciding. If they sum to the total, it is standard/explicit, even if the speaker said "before tax", "pre-tax" or "subtotal". Being food, a restaurant, or a bar is NOT sufficient. **When in any doubt, use "standard".**
 
 ## Splits
 

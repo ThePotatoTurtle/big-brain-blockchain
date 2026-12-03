@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "postinstall": "prisma generate",
-    "voice-eval": "tsx scripts/voice-eval.ts"
+    "voice-eval": "tsx scripts/voice-eval.ts",
+    "receipt-eval": "tsx scripts/receipt-eval.ts"
   },
   "prisma": {
     "seed": "npx tsx prisma/seed.ts"

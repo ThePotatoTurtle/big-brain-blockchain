@@ -196,7 +196,7 @@ export async function POST(request: NextRequest) {
     const today = todayString();
 
     const message = await client.messages.create({
-      model: "claude-sonnet-5",
+      model: "claude-sonnet-5-5",
       max_tokens: 4096,
       // The system prompt is long and byte-identical across calls except for
       // the date, so it caches cleanly and costs ~nothing after the first call.
