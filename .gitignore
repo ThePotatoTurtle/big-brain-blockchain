@@ -44,3 +44,9 @@ next-env.d.ts
 
 # Real ledger exports — never track (repo is public)
 *.xlsx
+
+# Temporary working notes
+SCOPE-TEMP.md
+
+# Review card previews show real numbers
+review-previews/

@@ -1,6 +1,7 @@
 import { getUserById } from "@/lib/users";
 import { generateBalanceGraphPng, LARGE_TX_THRESHOLD_CENTS } from "@/lib/balance-graph";
-import type { MonthlyDigest } from "@/lib/digest";
+import type { ReviewStats } from "@/lib/review";
+import { renderReviewPngs, type ReviewImageOptions } from "@/lib/review-image";
 
 const GRAPH_FILENAME = "balance.png";
 /** Delay before the graph message so it reliably lands after the main one. */
@@ -492,87 +493,44 @@ async function postGraphMessage(
   });
 }
 
-const DIGEST_COLOR = 0x8b5cf6; // violet, distinct from per-entry embeds
+/**
+ * Which look the review cards are posted with. `npm run review-preview` renders
+ * the alternatives (see REVIEW_THEMES in review-image.ts). The yearly card is
+ * long, so it goes out as several same-size images, one per message: Discord
+ * shrinks a tall image, but shows equal landscape ones at one width.
+ */
+const REVIEW_CARD_STYLE: Record<ReviewStats["period"]["kind"], ReviewImageOptions> = {
+  month: { theme: "blue", layout: "dashboard", chart: false },
+  year: { theme: "blue", layout: "pages", chart: true },
+};
 
-function buildDigestEmbed(d: MonthlyDigest): DiscordEmbed {
-  const name = (userId: number) => getUserById(userId)?.name ?? "?";
-  const signedList = (rows: { userId: number; amountCents: number }[]) =>
-    rows
-      .map((r) => `${name(r.userId)}: ${r.amountCents > 0 ? "+" : ""}${moneySigned(r.amountCents)}`)
-      .join("\n");
-
-  const entries = [`${d.expenseCount} ${d.expenseCount === 1 ? "expense" : "expenses"}`];
-  if (d.settlementCount > 0) {
-    entries.push(
-      `${d.settlementCount} ${d.settlementCount === 1 ? "settlement" : "settlements"} (${money(d.settledCents)})`
-    );
-  }
-
-  const fields = [
-    { name: "Spent", value: moneySigned(d.spentCents), inline: true },
-    { name: "Entries", value: entries.join("\n"), inline: true },
-  ];
-  if (d.biggest) {
-    fields.push({
-      name: "Biggest expense",
-      value: truncate(
-        `${d.biggest.item}: ${money(d.biggest.amountCents)} (${d.biggest.payerIds.map(name).join(" & ")})`,
-        1024
-      ),
-      inline: false,
-    });
-  }
-  if (d.topSpender) {
-    fields.push({
-      name: "Biggest spender",
-      value: `${name(d.topSpender.userId)}: ${money(d.topSpender.amountCents)}`,
-      inline: false,
-    });
-  }
-  if (d.tripsClosed.length > 0) {
-    fields.push({ name: "Trips closed", value: truncate(d.tripsClosed.join(", "), 1024), inline: false });
-  }
-  if (d.changes.length > 0) {
-    fields.push({ name: "Balance changes", value: signedList(d.changes), inline: true });
-  }
-  fields.push({ name: "Balances at month end", value: signedList(d.balances), inline: true });
-
-  return {
-    title: `🗓️ ${d.label} in review`,
-    color: DIGEST_COLOR,
-    fields,
-    timestamp: new Date().toISOString(),
-  };
-}
-
-/** Post the monthly digest, then a balance chart for everyone whose balance moved. */
-export async function sendMonthlyDigest(digest: MonthlyDigest): Promise<void> {
+/** Post a month-in-review or year-in-review card as one or more images. */
+export async function sendReviewCard(stats: ReviewStats): Promise<void> {
   const url = process.env.DISCORD_WEBHOOK_URL;
   if (!url) {
-    console.warn("DISCORD_WEBHOOK_URL not set, skipping monthly digest");
+    console.warn("DISCORD_WEBHOOK_URL not set, skipping review card");
     return;
   }
 
-  const payloadJson = JSON.stringify({
-    username: "Big Brain Blockchain",
-    embeds: [buildDigestEmbed(digest)],
-  });
-  await postWebhook(url, () => ({
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: payloadJson,
-  }));
-
-  // Isolated so a chart failure never affects the digest above
-  try {
-    const graphPng = await generateBalanceGraphPng(
-      digest.changes.map((c) => c.userId),
-      digest.endDate
-    );
-    if (!graphPng) return;
-    await postGraphMessage(url, `📈 Balance history — ${digest.label}`, DIGEST_COLOR, graphPng);
-  } catch (err) {
-    console.error("Monthly digest graph failed:", err);
+  const pngs = renderReviewPngs(stats, REVIEW_CARD_STYLE[stats.period.kind]);
+  for (let i = 0; i < pngs.length; i++) {
+    // Discord orders by receipt time; a brief gap keeps the images in order
+    if (i > 0) await new Promise((r) => setTimeout(r, GRAPH_FOLLOWUP_DELAY_MS));
+    const payloadJson = JSON.stringify({
+      username: "Big Brain Blockchain",
+      ...(i === 0 ? { content: `**${stats.period.label} in review**` } : {}),
+    });
+    await postWebhook(url, () => {
+      // Fresh body per attempt so retries can't reuse a consumed stream
+      const form = new FormData();
+      form.append("payload_json", payloadJson);
+      form.append(
+        "files[0]",
+        new Blob([new Uint8Array(pngs[i])], { type: "image/png" }),
+        `review-${i + 1}.png`
+      );
+      return { method: "POST", body: form };
+    });
   }
 }
 
