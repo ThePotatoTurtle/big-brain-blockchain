@@ -50,6 +50,8 @@ async function checkExistingTripLock(tripId: string | null): Promise<string | nu
   return null;
 }
 
+type Amounts = { userId: number; amountCents: number }[];
+
 /** Pick out image attachment URLs (Discord can only embed images, not PDFs). */
 function imageUrlsFrom(
   attachments: { fileUrl: string; fileName: string }[] | undefined | null
@@ -171,6 +173,14 @@ export async function PUT(request: NextRequest) {
       }
     }
 
+    // Settlements keep who paid whom only in their lines; read them before the
+    // update replaces them, for the "Changed" lines in the notification.
+    const previousLines =
+      existing.type === "settlement"
+        ? await prisma.transactionLine.findMany({ where: { transactionId: id } })
+        : [];
+    const previousDate = existing.date.toISOString().split("T")[0];
+
     let lines;
     let item = data.item;
 
@@ -254,6 +264,8 @@ export async function PUT(request: NextRequest) {
       : await prisma.attachment.findMany({ where: { transactionId: id } });
     const editImageUrls = imageUrlsFrom(editAttachments);
 
+    const previousFrom = previousLines.find((l) => l.amount > 0);
+    const previousTo = previousLines.find((l) => l.amount < 0);
     const editTripName = existing.tripId ? getTripBySlug(existing.tripId)?.name : undefined;
     const editCurrency = data.currency ?? existing.currency;
 
@@ -261,6 +273,17 @@ export async function PUT(request: NextRequest) {
     if (data.type === "expense") {
       await sendDiscordNotification({
         type: "edited_expense",
+        previous:
+          existing.type === "expense"
+            ? {
+                item: existing.item,
+                date: previousDate,
+                totalAmountCents: existing.totalAmountCents,
+                notes: existing.notes,
+                payers: existing.payersJson as Amounts | null,
+                shares: existing.sharesJson as Amounts | null,
+              }
+            : undefined,
         date: data.date,
         item,
         notes: data.notes ?? null,
@@ -275,6 +298,15 @@ export async function PUT(request: NextRequest) {
     } else if (data.type === "settlement") {
       await sendDiscordNotification({
         type: "edited_settlement",
+        previous: previousFrom && previousTo
+          ? {
+              date: previousDate,
+              amountCents: existing.totalAmountCents ?? previousFrom.amount,
+              fromUserId: previousFrom.userId,
+              toUserId: previousTo.userId,
+              notes: existing.notes,
+            }
+          : undefined,
         date: data.date,
         item,
         notes: data.notes ?? null,

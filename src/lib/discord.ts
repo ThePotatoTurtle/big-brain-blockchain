@@ -1,4 +1,5 @@
 import { getUserById } from "@/lib/users";
+import { isReceiptNotes, parseReceiptNotes } from "@/lib/receipt";
 import { generateBalanceGraphPng, LARGE_TX_THRESHOLD_CENTS } from "@/lib/balance-graph";
 import type { ReviewStats } from "@/lib/review";
 import { renderReviewPngs, type ReviewImageOptions } from "@/lib/review-image";
@@ -70,8 +71,28 @@ interface ConversionNotification extends TripContext {
   rateNote: string;
 }
 
+/** How an expense looked before an edit, for the "Changed" lines. */
+export interface PreviousExpense {
+  item: string;
+  date: string;
+  totalAmountCents: number | null;
+  notes: string | null;
+  payers?: { userId: number; amountCents: number }[] | null;
+  shares?: { userId: number; amountCents: number }[] | null;
+}
+
+/** How a settlement looked before an edit. */
+export interface PreviousSettlement {
+  date: string;
+  amountCents: number;
+  fromUserId: number;
+  toUserId: number;
+  notes: string | null;
+}
+
 interface EditedExpenseNotification extends TripContext {
   type: "edited_expense";
+  previous?: PreviousExpense;
   date: string;
   item: string;
   notes: string | null;
@@ -84,6 +105,7 @@ interface EditedExpenseNotification extends TripContext {
 
 interface EditedSettlementNotification extends TripContext {
   type: "edited_settlement";
+  previous?: PreviousSettlement;
   date: string;
   item: string;
   notes: string | null;
@@ -94,7 +116,7 @@ interface EditedSettlementNotification extends TripContext {
   imageUrls?: string[];
 }
 
-type TransactionNotification =
+export type TransactionNotification =
   | ExpenseNotification
   | SettlementNotification
   | DeletionNotification
@@ -103,23 +125,23 @@ type TransactionNotification =
   | TransferNotification
   | ConversionNotification;
 
-interface DiscordEmbed {
+interface EmbedField {
+  name: string;
+  value: string;
+  inline: boolean;
+}
+
+export interface DiscordEmbed {
+  /** Small line above the title. */
+  author?: { name: string };
   title: string;
+  description?: string;
   color: number;
-  fields: { name: string; value: string; inline: boolean }[];
-  timestamp: string;
+  fields: EmbedField[];
+  timestamp?: string;
   url?: string;
   image?: { url: string };
   footer?: { text: string };
-}
-
-/**
- * Footer showing the currency code for trip transactions, so currencies that
- * share a symbol (e.g. CAD/USD "$", JPY/CNY "¥") are unambiguous. Discord
- * renders this as "{code} • {timestamp}". Main-ledger entries (no trip) get none.
- */
-function currencyFooter(data: TripContext): { text: string } | undefined {
-  return data.tripName ? { text: data.currency ?? "CAD" } : undefined;
 }
 
 /**
@@ -136,19 +158,14 @@ function isSelfExpense(
   return shares.length > 0 && Array.from(net.values()).every((v) => v === 0);
 }
 
-/** Footer for expenses: currency code (trip only) + a "Self expense" tag when applicable. */
-function expenseFooter(data: ExpenseNotification | EditedExpenseNotification): { text: string } | undefined {
-  const parts: string[] = [];
-  if (data.tripName) parts.push(data.currency ?? "CAD");
-  if (isSelfExpense(data.payers, data.shares)) parts.push("Self expense");
-  return parts.length > 0 ? { text: parts.join(" · ") } : undefined;
-}
-
 /** Format minor units for the given currency (JPY = whole yen, default = dollars). */
 function money(n: number, currency?: string): string {
   const abs = Math.abs(n);
   if (currency === "JPY") return `¥${abs.toLocaleString("en-US")}`;
-  return `$${(abs / 100).toFixed(2)}`;
+  return `$${(abs / 100).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 }
 
 /** Like money(), but keeps a leading "-" for negative values (rebate/refund entries). */
@@ -156,107 +173,335 @@ function moneySigned(n: number, currency?: string): string {
   return `${n < 0 ? "-" : ""}${money(n, currency)}`;
 }
 
-/** Prefix embed titles with the trip name when present. */
-function withTrip(title: string, tripName?: string): string {
-  return tripName ? `[${tripName}] ${title}` : title;
+/* ------------------------- shared embed pieces -------------------------- */
+
+const COLOR = {
+  expense: 0x3b82f6, // blue
+  rebate: 0x06b6d4, // cyan
+  settlement: 0x10b981, // green
+  edited: 0xf59e0b, // amber
+  deleted: 0xef4444, // red
+};
+
+/** Receipts list this many lines; longer ones show one fewer plus "+N more". */
+const MAX_ITEM_LINES = 10;
+
+const nameOf = (id: number) => getUserById(id)?.name ?? "?";
+
+/** Escape Discord markdown in text people typed, so "5*5" or "a_b" shows as written. */
+function esc(s: string): string {
+  return s.replace(/([\\*_~`|>])/g, "\\$1");
 }
 
-function buildExpenseEmbed(data: ExpenseNotification): DiscordEmbed {
+function truncate(s: string, max: number): string {
+  return s.length <= max ? s : s.slice(0, max - 1) + "…";
+}
+
+/**
+ * Typed text cut to `max` characters and then escaped. Cutting first means the
+ * cut can never land between a backslash and the character it escapes.
+ */
+function escFit(s: string, max: number): string {
+  let keep = max;
+  let out = esc(truncate(s, keep));
+  while (out.length > max && keep > 10) {
+    keep -= 10;
+    out = esc(truncate(s, keep));
+  }
+  return out;
+}
+
+function joinAnd(parts: string[]): string {
+  if (parts.length <= 1) return parts[0] ?? "";
+  return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+}
+
+/** "Sun, Oct 18", with the year added when it isn't the current one. */
+function prettyDate(iso: string): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return iso;
+  const thisYear = d.getUTCFullYear() === new Date().getUTCFullYear();
+  return d.toLocaleDateString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    ...(thisYear ? {} : { year: "numeric" }),
+    timeZone: "UTC",
+  });
+}
+
+/** The small line above the title: what happened, and on which trip. */
+function label(text: string, tripName?: string): { name: string } {
+  return { name: truncate(tripName ? `${text} · ${tripName}` : text, 256) };
+}
+
+/** One cell per person; Discord lays inline fields out three to a row. */
+function splitFields(
+  shares: { userId: number; amountCents: number }[],
+  currency?: string
+): EmbedField[] {
+  // Discord allows 25 fields; leave room for the others.
+  return shares.slice(0, 18).map((s) => ({
+    name: nameOf(s.userId),
+    value: moneySigned(s.amountCents, currency),
+    inline: true,
+  }));
+}
+
+function noteField(text: string | null | undefined): EmbedField[] {
+  const note = text?.trim();
+  return note ? [{ name: "Note", value: escFit(note, 500), inline: false }] : [];
+}
+
+/**
+ * Split scanner-written notes into an item list, a footer line and whatever
+ * the person typed themselves. Notes that didn't come from the scanner are
+ * returned whole as the note.
+ */
+function receiptParts(
+  notes: string | null,
+  currency: string | undefined,
+  shareIds: number[]
+): { items: EmbedField[]; footer: string[]; note: string | null } {
+  const decimals = currency === "JPY" ? 0 : 2;
+  const parsed = notes && isReceiptNotes(notes) ? parseReceiptNotes(notes, decimals) : null;
+  if (!notes || !parsed) return { items: [], footer: [], note: notes };
+
+  const minor = (price: string) => Math.round(parseFloat(price) * Math.pow(10, decimals));
+  const line = (it: (typeof parsed)[number]) => {
+    const qty = it.quantity > 1 ? ` ×${it.quantity}` : "";
+    // Only name people when the item wasn't shared by everyone in the split
+    const everyone = shareIds.every((id) => it.assignedUserIds.includes(id));
+    const who = everyone ? "" : ` · ${it.assignedUserIds.map(nameOf).join(", ")}`;
+    return `${escFit(it.description, 60)}${qty} · ${money(minor(it.totalPrice), currency)}${who}`;
+  };
+
+  const shown = parsed.length > MAX_ITEM_LINES ? parsed.slice(0, MAX_ITEM_LINES - 1) : parsed;
+  const hidden = parsed.slice(shown.length);
+  const lines = shown.map(line);
+  if (hidden.length > 0) {
+    const rest = hidden.reduce((sum, it) => sum + minor(it.totalPrice), 0);
+    lines.push(`+${hidden.length} more · ${money(rest, currency)}`);
+  }
+
+  const footer: string[] = [];
+  const subtotal = /^Items subtotal: (.+)$/m.exec(notes)?.[1];
+  const markup = /^Tax\/tip markup: (.+)$/m.exec(notes)?.[1];
+  if (subtotal) footer.push(`Subtotal ${subtotal}`);
+  if (markup) footer.push(`tax and tip ${markup.startsWith("-") ? "" : "+"}${markup}`);
+
+  return {
+    items: [
+      {
+        name: `${parsed.length} item${parsed.length === 1 ? "" : "s"}`,
+        value: truncate(lines.join("\n"), 1024),
+        inline: false,
+      },
+    ],
+    footer,
+    note: notes.split("Receipt items:")[0].trim() || null,
+  };
+}
+
+function footerOf(parts: string[]): { text: string } | undefined {
+  return parts.length > 0 ? { text: truncate(parts.join(" · "), 2048) } : undefined;
+}
+
+/* ------------------------------- expenses ------------------------------- */
+
+function buildExpenseEmbed(
+  data: ExpenseNotification | EditedExpenseNotification
+): DiscordEmbed {
+  const edited = data.type === "edited_expense";
   // Negative total = a rebate/refund entry (money going back to people)
   const isRebate = data.totalAmountCents < 0;
+  const receipt = receiptParts(
+    data.notes,
+    data.currency,
+    data.shares.map((s) => s.userId)
+  );
 
-  // Payers line
-  const payerLines = data.payers.map((p) => {
-    const name = getUserById(p.userId)?.name ?? "?";
-    return `${name}: ${moneySigned(p.amountCents, data.currency)}`;
-  });
-  const payerStr =
-    payerLines.length === 1
-      ? payerLines[0].split(":")[0] // just the name if single payer
-      : payerLines.join(", ");
+  const payers =
+    data.payers.length === 1
+      ? `**${nameOf(data.payers[0].userId)}**`
+      : joinAnd(
+          data.payers.map(
+            (p) => `**${nameOf(p.userId)}** (${moneySigned(p.amountCents, data.currency)})`
+          )
+        );
 
-  // Shares (who owes what)
-  const shareLines = data.shares
-    .map((s) => {
-      const name = getUserById(s.userId)?.name ?? "?";
-      return `${name}: ${moneySigned(s.amountCents, data.currency)}`;
-    })
-    .join("\n");
+  const footer = [...receipt.footer];
+  if (data.tripName) footer.push(data.currency ?? "CAD");
+  if (isSelfExpense(data.payers, data.shares)) footer.push("Self expense");
 
-  const fields = [
-    { name: isRebate ? "Rebated by" : "Paid by", value: payerStr, inline: true },
-    { name: "Total", value: moneySigned(data.totalAmountCents, data.currency), inline: true },
-    { name: "Date", value: data.date, inline: true },
-    { name: isRebate ? "Credited" : "Split", value: shareLines, inline: false },
-  ];
-
-  if (data.notes) {
-    fields.push({ name: "Notes", value: truncate(data.notes, 500), inline: false });
-  }
+  const what = isRebate ? "rebate" : "expense";
+  const changes = edited && data.previous ? expenseChanges(data.previous, data) : [];
 
   return {
-    title: withTrip(
-      `${isRebate ? "New rebate/refund" : "New expense"}: ${data.item}`,
+    author: label(
+      `${edited ? `Edited ${what}` : `New ${what}`}${receipt.items.length ? " · receipt" : ""}`,
       data.tripName
     ),
-    color: isRebate ? 0xf59e0b : 0x3b82f6, // amber for rebate, blue for expense
-    fields,
-    timestamp: new Date().toISOString(),
-    footer: expenseFooter(data),
+    title: escFit(data.item, 256),
+    description: `**${moneySigned(data.totalAmountCents, data.currency)}** ${
+      isRebate ? "rebated by" : "paid by"
+    } ${payers} · ${prettyDate(data.date)}`,
+    color: edited ? COLOR.edited : isRebate ? COLOR.rebate : COLOR.expense,
+    fields: [
+      ...changedField(changes),
+      ...splitFields(data.shares, data.currency),
+      ...receipt.items,
+      ...noteField(receipt.note),
+    ],
+    footer: footerOf(footer),
   };
 }
 
-function buildSettlementEmbed(data: SettlementNotification): DiscordEmbed {
-  const from = getUserById(data.fromUserId)?.name ?? "?";
-  const to = getUserById(data.toUserId)?.name ?? "?";
+/* ------------------------------ settlements ----------------------------- */
 
-  const fields = [
-    { name: "From", value: from, inline: true },
-    { name: "To", value: to, inline: true },
-    { name: "Amount", value: money(data.amountCents, data.currency), inline: true },
-    { name: "Date", value: data.date, inline: false },
-  ];
-
-  if (data.notes) {
-    fields.push({ name: "Notes", value: truncate(data.notes, 500), inline: false });
-  }
+function buildSettlementEmbed(
+  data: SettlementNotification | EditedSettlementNotification
+): DiscordEmbed {
+  const edited = data.type === "edited_settlement";
+  const from = nameOf(data.fromUserId);
+  const to = nameOf(data.toUserId);
+  // The item is auto-named "X paid Y" unless someone typed their own
+  const custom = data.item && data.item !== `${from} paid ${to}` ? data.item : null;
+  const changes = edited && data.previous ? settlementChanges(data.previous, data) : [];
 
   return {
-    title: withTrip(`Settlement: ${data.item}`, data.tripName),
-    color: 0x10b981, // green
-    fields,
-    timestamp: new Date().toISOString(),
-    footer: currencyFooter(data),
+    author: label(edited ? "Edited settlement" : "Settlement", data.tripName),
+    title: `${from} → ${to}`,
+    description:
+      `**${money(data.amountCents, data.currency)}** · ${prettyDate(data.date)}` +
+      (custom ? `\n${escFit(custom, 300)}` : ""),
+    color: edited ? COLOR.edited : COLOR.settlement,
+    fields: [...changedField(changes), ...noteField(data.notes)],
+    footer: footerOf(data.tripName ? [data.currency ?? "CAD"] : []),
   };
 }
+
+/* ------------------------------- deletions ------------------------------ */
 
 function buildDeletionEmbed(data: DeletionNotification): DiscordEmbed {
-  const typeLabel =
+  const what =
     data.transactionType === "settlement"
-      ? "Settlement"
+      ? "settlement"
       : (data.totalAmountCents ?? 0) < 0
-        ? "Rebate/refund"
-        : "Expense";
-  const fields = [
-    { name: "Type", value: typeLabel, inline: true },
-    { name: "Date", value: data.date, inline: true },
-  ];
-  if (data.totalAmountCents != null) {
-    fields.push({ name: "Amount", value: moneySigned(data.totalAmountCents, data.currency), inline: true });
-  }
+        ? "rebate"
+        : "expense";
+  const amount =
+    data.totalAmountCents != null
+      ? `**${moneySigned(data.totalAmountCents, data.currency)}** · `
+      : "";
 
   return {
-    title: withTrip(`Deleted: ${data.item}`, data.tripName),
-    color: 0xef4444, // red
-    fields,
-    timestamp: new Date().toISOString(),
-    footer: currencyFooter(data),
+    author: label(`Deleted ${what}`, data.tripName),
+    title: `~~${escFit(data.item, 250)}~~`,
+    description: `${amount}${prettyDate(data.date)}`,
+    color: COLOR.deleted,
+    fields: [],
+    footer: footerOf(data.tripName ? [data.currency ?? "CAD"] : []),
   };
+}
+
+/* ---------------------------- what an edit changed ---------------------- */
+
+function changedField(lines: string[]): EmbedField[] {
+  return lines.length > 0
+    ? [{ name: "Changed", value: truncate(lines.join("\n"), 1024), inline: false }]
+    : [];
+}
+
+const sameIds = (a: number[], b: number[]) =>
+  a.length === b.length && a.every((id) => b.includes(id));
+const amountKey = (list: { userId: number; amountCents: number }[]) =>
+  list
+    .map((x) => `${x.userId}:${x.amountCents}`)
+    .sort()
+    .join(",");
+
+function expenseChanges(
+  prev: PreviousExpense,
+  data: EditedExpenseNotification
+): string[] {
+  const out: string[] = [];
+  const cur = data.currency;
+  if (prev.item !== data.item) {
+    out.push(`Name: ${escFit(prev.item, 80)} → ${escFit(data.item, 80)}`);
+  }
+  const totalChanged =
+    prev.totalAmountCents != null && prev.totalAmountCents !== data.totalAmountCents;
+  if (totalChanged) {
+    out.push(
+      `Total: ${moneySigned(prev.totalAmountCents!, cur)} → ${moneySigned(data.totalAmountCents, cur)}`
+    );
+  }
+  if (prev.date !== data.date) {
+    out.push(`Date: ${prettyDate(prev.date)} → ${prettyDate(data.date)}`);
+  }
+
+  // Entries from before payers and shares were stored can't be compared
+  if (prev.payers?.length) {
+    const before = prev.payers.map((p) => p.userId);
+    const after = data.payers.map((p) => p.userId);
+    if (!sameIds(before, after)) {
+      out.push(
+        `Paid by: ${joinAnd(before.map(nameOf))} → ${joinAnd(after.map(nameOf))}`
+      );
+    } else if (!totalChanged && amountKey(prev.payers) !== amountKey(data.payers)) {
+      out.push("Paid by: amounts changed");
+    }
+  }
+  if (prev.shares?.length) {
+    const before = prev.shares.map((s) => s.userId);
+    const after = data.shares.map((s) => s.userId);
+    const added = after.filter((id) => !before.includes(id));
+    const removed = before.filter((id) => !after.includes(id));
+    if (added.length || removed.length) {
+      const bits = [
+        added.length ? `added ${joinAnd(added.map(nameOf))}` : "",
+        removed.length ? `removed ${joinAnd(removed.map(nameOf))}` : "",
+      ].filter(Boolean);
+      out.push(`Split: ${bits.join(", ")}`);
+    } else if (!totalChanged && amountKey(prev.shares) !== amountKey(data.shares)) {
+      out.push("Split: amounts changed");
+    }
+  }
+
+  if ((prev.notes ?? "") !== (data.notes ?? "")) {
+    out.push(
+      isReceiptNotes(prev.notes) || isReceiptNotes(data.notes)
+        ? "Receipt items or note updated"
+        : "Note updated"
+    );
+  }
+  return out;
+}
+
+function settlementChanges(
+  prev: PreviousSettlement,
+  data: EditedSettlementNotification
+): string[] {
+  const out: string[] = [];
+  if (prev.fromUserId !== data.fromUserId || prev.toUserId !== data.toUserId) {
+    out.push(
+      `Who: ${nameOf(prev.fromUserId)} → ${nameOf(prev.toUserId)} became ${nameOf(data.fromUserId)} → ${nameOf(data.toUserId)}`
+    );
+  }
+  if (prev.amountCents !== data.amountCents) {
+    out.push(
+      `Amount: ${money(prev.amountCents, data.currency)} → ${money(data.amountCents, data.currency)}`
+    );
+  }
+  if (prev.date !== data.date) {
+    out.push(`Date: ${prettyDate(prev.date)} → ${prettyDate(data.date)}`);
+  }
+  if ((prev.notes ?? "") !== (data.notes ?? "")) out.push("Note updated");
+  return out;
 }
 
 function buildTransferEmbed(data: TransferNotification): DiscordEmbed {
-  const nameOf = (id: number) => getUserById(id)?.name ?? "?";
-
   // Who ends up owing / being owed on the main ledger
   const owed = data.lines.filter((l) => l.amountCents > 0);
   const owes = data.lines.filter((l) => l.amountCents < 0);
@@ -332,24 +577,6 @@ function buildConversionEmbed(data: ConversionNotification): DiscordEmbed {
   };
 }
 
-function buildEditedExpenseEmbed(data: EditedExpenseNotification) {
-  const embed = buildExpenseEmbed({ ...data, type: "expense" });
-  embed.title = withTrip(`Edited: ${data.item}`, data.tripName);
-  embed.color = 0xf59e0b; // amber
-  return embed;
-}
-
-function buildEditedSettlementEmbed(data: EditedSettlementNotification) {
-  const embed = buildSettlementEmbed({ ...data, type: "settlement" });
-  embed.title = withTrip(`Edited: ${data.item}`, data.tripName);
-  embed.color = 0xf59e0b; // amber
-  return embed;
-}
-
-function truncate(s: string, max: number): string {
-  return s.length <= max ? s : s.slice(0, max - 1) + "\u2026";
-}
-
 /**
  * Balance graph for large transactions. Main-ledger new expenses/settlements
  * only \u2014 trip balances are isolated and may be non-CAD, so a CAD balance chart
@@ -376,6 +603,24 @@ async function maybeBalanceGraph(
   return generateBalanceGraphPng(userIds, data.date);
 }
 
+/** The embed for a notification, before any photos or chart are attached. */
+export function buildNotificationEmbed(data: TransactionNotification): DiscordEmbed {
+  switch (data.type) {
+    case "deletion":
+      return buildDeletionEmbed(data);
+    case "conversion":
+      return buildConversionEmbed(data);
+    case "transfer":
+      return buildTransferEmbed(data);
+    case "expense":
+    case "edited_expense":
+      return buildExpenseEmbed(data);
+    case "settlement":
+    case "edited_settlement":
+      return buildSettlementEmbed(data);
+  }
+}
+
 export async function sendDiscordNotification(
   data: TransactionNotification
 ): Promise<void> {
@@ -385,21 +630,7 @@ export async function sendDiscordNotification(
     return;
   }
 
-  const embed =
-    data.type === "deletion"
-      ? buildDeletionEmbed(data)
-      : data.type === "conversion"
-        ? buildConversionEmbed(data)
-        : data.type === "transfer"
-          ? buildTransferEmbed(data)
-          : data.type === "edited_expense"
-          ? buildEditedExpenseEmbed(data)
-          : data.type === "edited_settlement"
-            ? buildEditedSettlementEmbed(data)
-            : data.type === "expense"
-              ? buildExpenseEmbed(data)
-              : buildSettlementEmbed(data);
-
+  const embed = buildNotificationEmbed(data);
   const embeds: DiscordEmbed[] = [embed];
 
   // Attach photos. One image goes straight on the main embed. For several,
@@ -416,37 +647,56 @@ export async function sendDiscordNotification(
         title: "",
         color: embed.color,
         fields: [],
-        timestamp: embed.timestamp,
         url: galleryUrl,
         image: { url: imageUrls[i] },
       });
     }
   }
 
-  const payloadJson = JSON.stringify({
-    username: "Big Brain Blockchain",
-    embeds,
-  });
+  // An embed has one image slot. With no photo in it, the balance chart goes
+  // there and the whole notification is a single message.
+  if (imageUrls.length === 0) {
+    let graphPng: Buffer | null = null;
+    try {
+      graphPng = await maybeBalanceGraph(data);
+    } catch (err) {
+      console.error("Balance graph failed:", err);
+    }
+    if (graphPng) {
+      const png = graphPng;
+      embed.image = { url: `attachment://${GRAPH_FILENAME}` };
+      const withChart = JSON.stringify({ username: "Big Brain Blockchain", embeds });
+      await postWebhook(url, () => {
+        // Fresh body per attempt so retries can't reuse a consumed stream
+        const form = new FormData();
+        form.append("payload_json", withChart);
+        form.append(
+          "files[0]",
+          new Blob([new Uint8Array(png)], { type: "image/png" }),
+          GRAPH_FILENAME
+        );
+        return { method: "POST", body: form };
+      });
+      return;
+    }
+  }
 
-  // 1. The transaction message itself — plain JSON, keeps the receipt-photo
-  //    embeds entirely to itself.
   await postWebhook(url, () => ({
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: payloadJson,
+    body: JSON.stringify({ username: "Big Brain Blockchain", embeds }),
   }));
+  if (imageUrls.length === 0) return;
 
-  // 2. Balance graph as a SEPARATE follow-up message, so it can never contend
-  //    with receipt images for the main embed's single image slot. Generated
-  //    after the main send so a slow render doesn't delay the notification, and
-  //    fully isolated so a failure here never affects the message above.
+  // With photos, the chart follows as its own message so it never competes
+  // with them for the image slot. A failure here never affects the message above.
   try {
     const graphPng = await maybeBalanceGraph(data);
     if (!graphPng) return;
 
     await postGraphMessage(
       url,
-      `📈 Balance history — ${"item" in data ? data.item : ""}`,
+      `Balance history: ${"item" in data ? data.item : ""}`,
       embed.color,
       graphPng
     );

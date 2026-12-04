@@ -24,7 +24,7 @@ Each transaction stores one row per person holding their net position, meaning w
 
 **Search and statements.** The transactions page can be searched by item or notes and filtered by person, type and date. Tap a name on the home page to see every entry that moved that person's balance, with a running total.
 
-**Discord.** Adds, edits and deletes all post to a webhook. Anything over $100 also gets a balance chart rendered and attached as an image. On the 1st of each month a "month in review" card for the previous month goes out too, drawn as an image: total spent, biggest expense, biggest spender, balance changes and where everyone stands. On January 1 a "year in review" follows, with spending by month, the most-visited places, trips and a balance chart. Discord shrinks tall images, so the yearly one is posted as several same-size images, one per message, that read as one long card.
+**Discord.** Adds, edits and deletes all post to a webhook. Edits list what changed, and scanned receipts show their items. Anything over $100 also gets a balance chart rendered and attached as an image. On the 1st of each month a "month in review" card for the previous month goes out too, drawn as an image: total spent, biggest expense, biggest spender, balance changes and where everyone stands. On January 1 a "year in review" follows, with spending by month, the most-visited places, trips and a balance chart. Discord shrinks tall images, so the yearly one is posted as several same-size images, one per message, that read as one long card.
 
 There's also file attachments on entries, a few colour themes, and the whole thing is built mobile first.
 
