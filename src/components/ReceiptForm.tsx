@@ -8,6 +8,8 @@ import { computeProRataShares, formatReceiptNotes } from "@/lib/receipt";
 import { toMinorUnits, formatMoney, type TripConfig, type TripCurrency } from "@/lib/trips";
 import type { CreateTransactionRequest } from "@/lib/types";
 import AmountChips from "./AmountChips";
+import DuplicatePrompt, { postTransaction } from "./DuplicatePrompt";
+import type { PossibleDuplicate } from "@/lib/duplicates";
 
 const CAD_DEFAULT: TripCurrency = { code: "CAD", symbol: "$", decimals: 2 };
 
@@ -104,6 +106,13 @@ export default function ReceiptForm({
   const [phase, setPhase] = useState<Phase>("upload");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  // Set while the "possible duplicate" question is showing. Keeps the upload
+  // result so confirming doesn't upload the receipt a second time.
+  const [pendingDuplicate, setPendingDuplicate] = useState<{
+    match: PossibleDuplicate;
+    attachmentUrls: { fileUrl: string; fileName: string }[];
+    uploadWarning: string;
+  } | null>(null);
 
   // Currency (trips can toggle; main ledger is CAD)
   const [currencyCode, setCurrencyCode] = useState(trip?.currencies[0]?.code ?? "CAD");
@@ -449,16 +458,18 @@ export default function ReceiptForm({
     );
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (confirmed = false) => {
     if (!canSubmit) return;
     setPhase("submitting");
     setError("");
 
     try {
       // Upload receipt file if present (non-blocking: expense still created if upload fails)
-      let attachmentUrls: { fileUrl: string; fileName: string }[] = [];
-      let uploadWarning = "";
-      if (receiptFile) {
+      const uploaded = confirmed ? pendingDuplicate : null;
+      let attachmentUrls: { fileUrl: string; fileName: string }[] =
+        uploaded?.attachmentUrls ?? [];
+      let uploadWarning = uploaded?.uploadWarning ?? "";
+      if (receiptFile && !uploaded) {
         try {
           const uploadForm = new FormData();
           uploadForm.append("files", receiptFile);
@@ -524,17 +535,14 @@ export default function ReceiptForm({
           : {}),
       };
 
-      const res = await fetch("/api/transactions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || "Failed to create transaction");
+      const result = await postTransaction(body, confirmed);
+      if (result.status === "duplicate") {
+        setPendingDuplicate({ match: result.match, attachmentUrls, uploadWarning });
+        setPhase("edit");
+        return;
       }
 
+      setPendingDuplicate(null);
       setSuccess("Expense added!" + uploadWarning);
       setPhase("done");
       router.refresh();
@@ -561,6 +569,7 @@ export default function ReceiptForm({
     setMethodOther("");
     setError("");
     setSuccess("");
+    setPendingDuplicate(null);
   };
 
   // --- Render ---
@@ -1098,13 +1107,22 @@ export default function ReceiptForm({
           )}
 
           {/* Submit */}
-          <button
-            onClick={handleSubmit}
-            disabled={!canSubmit}
-            className="w-full py-3 bg-accent text-white font-medium rounded-lg transition-colors hover:bg-accent/90 disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            {phase !== "edit" ? "Submitting..." : "Add expense"}
-          </button>
+          {pendingDuplicate ? (
+            <DuplicatePrompt
+              match={pendingDuplicate.match}
+              busy={phase !== "edit"}
+              onConfirm={() => handleSubmit(true)}
+              onCancel={() => setPendingDuplicate(null)}
+            />
+          ) : (
+            <button
+              onClick={() => handleSubmit()}
+              disabled={!canSubmit}
+              className="w-full py-3 bg-accent text-white font-medium rounded-lg transition-colors hover:bg-accent/90 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {phase !== "edit" ? "Submitting..." : "Add expense"}
+            </button>
+          )}
         </div>
       )}
 

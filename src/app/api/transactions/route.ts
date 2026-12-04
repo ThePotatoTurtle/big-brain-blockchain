@@ -11,6 +11,7 @@ import { sendDiscordNotification } from "@/lib/discord";
 import { getTripBySlug } from "@/lib/trips";
 import { getTransactionsPage } from "@/lib/transaction-query";
 import { filtersFromParams } from "@/lib/transaction-filters";
+import { findPossibleDuplicate, type DuplicateResponse } from "@/lib/duplicates";
 import type { CreateTransactionRequest } from "@/lib/types";
 
 /**
@@ -380,6 +381,19 @@ export async function POST(request: NextRequest) {
         { error: "Internal error: transaction lines do not sum to zero" },
         { status: 500 }
       );
+    }
+
+    // New entries only (edits never ask): hold it back if it looks like a
+    // repeat, until the form resends with confirmDuplicate.
+    if (!body.confirmDuplicate) {
+      const possibleDuplicate = await findPossibleDuplicate(body);
+      if (possibleDuplicate) {
+        const payload: DuplicateResponse = {
+          error: "Possible duplicate",
+          possibleDuplicate,
+        };
+        return NextResponse.json(payload, { status: 409 });
+      }
     }
 
     // Create transaction atomically

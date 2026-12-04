@@ -95,9 +95,13 @@ export interface CreateSettlementRequest extends TripEntryFields {
   attachmentUrls?: { fileUrl: string; fileName: string }[];
 }
 
-export type CreateTransactionRequest =
+export type CreateTransactionRequest = (
   | ({ type: "expense" } & CreateExpenseRequest)
-  | ({ type: "settlement" } & CreateSettlementRequest);
+  | ({ type: "settlement" } & CreateSettlementRequest)
+) & {
+  /** Set when the person has seen the duplicate warning and wants it saved anyway. */
+  confirmDuplicate?: boolean;
+};
 
 /** One entry on a person's statement: what it did to their balance. */
 export interface StatementEntry {

@@ -10,6 +10,8 @@ import {
   formatMoney,
 } from "@/lib/trips";
 import AmountChips from "../AmountChips";
+import DuplicatePrompt, { postTransaction } from "../DuplicatePrompt";
+import type { PossibleDuplicate } from "@/lib/duplicates";
 
 /** Compress large images (esp. PNG clipboard pastes) to JPEG ≤ 4MB */
 function compressImage(file: File, maxBytes = 4 * 1024 * 1024): Promise<File> {
@@ -96,6 +98,12 @@ export default function TripEntryForm({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  // Set while the "possible duplicate" question is showing. Keeps the files
+  // already uploaded so confirming doesn't upload them a second time.
+  const [pendingDuplicate, setPendingDuplicate] = useState<{
+    match: PossibleDuplicate;
+    attachmentUrls: { fileUrl: string; fileName: string }[];
+  } | null>(null);
 
   // Trip-specific fields
   const [currencyCode, setCurrencyCode] = useState(trip.currencies[0].code);
@@ -303,15 +311,16 @@ export default function TripEntryForm({
     setError("");
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (confirmed = false) => {
     if (!canSubmit || isSubmitting) return;
     setIsSubmitting(true);
     setError("");
     setSuccess("");
 
     try {
-      let attachmentUrls: { fileUrl: string; fileName: string }[] = [];
-      if (files.length > 0) {
+      let attachmentUrls: { fileUrl: string; fileName: string }[] =
+        (confirmed && pendingDuplicate?.attachmentUrls) || [];
+      if (files.length > 0 && attachmentUrls.length === 0) {
         const formData = new FormData();
         files.forEach((f) => formData.append("files", f));
         const uploadRes = await fetch("/api/upload", { method: "POST", body: formData });
@@ -360,16 +369,13 @@ export default function TripEntryForm({
         };
       }
 
-      const res = await fetch("/api/transactions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || "Failed to create entry");
+      const result = await postTransaction(body, confirmed);
+      if (result.status === "duplicate") {
+        setPendingDuplicate({ match: result.match, attachmentUrls });
+        return;
       }
 
+      setPendingDuplicate(null);
       setSuccess(type === "expense" ? "Expense added!" : "Settlement recorded!");
       resetForm();
       onCreated();
@@ -977,17 +983,26 @@ export default function TripEntryForm({
         <div className="text-positive text-sm mb-3 bg-positive/10 rounded-lg px-3 py-2">{success}</div>
       )}
 
-      <button
-        onClick={handleSubmit}
-        disabled={!canSubmit || isSubmitting}
-        className="w-full py-3 bg-accent text-white font-medium rounded-lg transition-colors hover:bg-accent/90 disabled:opacity-40 disabled:cursor-not-allowed"
-      >
-        {isSubmitting
-          ? "Submitting..."
-          : type === "expense"
-            ? "Add expense"
-            : "Record settlement"}
-      </button>
+      {pendingDuplicate ? (
+        <DuplicatePrompt
+          match={pendingDuplicate.match}
+          busy={isSubmitting}
+          onConfirm={() => handleSubmit(true)}
+          onCancel={() => setPendingDuplicate(null)}
+        />
+      ) : (
+        <button
+          onClick={() => handleSubmit()}
+          disabled={!canSubmit || isSubmitting}
+          className="w-full py-3 bg-accent text-white font-medium rounded-lg transition-colors hover:bg-accent/90 disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          {isSubmitting
+            ? "Submitting..."
+            : type === "expense"
+              ? "Add expense"
+              : "Record settlement"}
+        </button>
+      )}
     </div>
   );
 }

@@ -14,6 +14,8 @@ Each transaction stores one row per person holding their net position, meaning w
 
 **Receipt scanning.** Photograph a receipt and Claude pulls out the line items, tax and total. Tick off who had what and it works out each share pro rata. If a number is smudged, torn off or otherwise unreadable, the scanner leaves that one field blank and says so at the top, so you fix that field and can trust the rest.
 
+**Duplicate warning.** If a new expense has the same total as one already logged within a day of it (same ledger, same currency), or a settlement repeats the same payment between the same two people, the form shows the entry it matched and asks before adding it again. Edits never trigger it.
+
 **Voice entry.** Hit the mic and say something like "paid ninety at the ramen place, split three ways". OpenRouter transcribes it, then Claude turns that into a date, an amount, people and a split. It matches misheard names against the group, asks who you are if you say "I", and warns about anything it wasn't sure of. It only fills the form in. You still check it and hit submit yourself.
 
 **Trips.** A trip is its own sub-ledger with its own members, categories, payment methods and currencies. Spend in two currencies at once, convert the foreign balance at whatever rate you actually got, then move the result into the main ledger in one step. Trip configs are plain TypeScript files, so adding one is a copy and paste.
