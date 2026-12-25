@@ -12,6 +12,7 @@ import { getTripBySlug } from "@/lib/trips";
 import { getTransactionsPage } from "@/lib/transaction-query";
 import { filtersFromParams } from "@/lib/transaction-filters";
 import { findPossibleDuplicate, type DuplicateResponse } from "@/lib/duplicates";
+import { deleteWithSnapshot } from "@/lib/restore";
 import type { CreateTransactionRequest } from "@/lib/types";
 
 /**
@@ -115,13 +116,11 @@ export async function DELETE(request: NextRequest) {
 
     // Currency conversions create a linked pair (foreign reversal + CAD add).
     // Delete the whole batch together so balances don't double-count.
-    if (transaction.conversionBatchId) {
-      await prisma.transaction.deleteMany({
-        where: { conversionBatchId: transaction.conversionBatchId },
-      });
-    } else {
-      // Delete — cascade removes lines and attachments automatically
-      await prisma.transaction.delete({ where: { id } });
+    const deleted = await deleteWithSnapshot(
+      transaction.conversionBatchId ? { conversionBatchId: transaction.conversionBatchId } : { id }
+    );
+    if (deleted.length === 0) {
+      return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
     }
 
     // Send discord notification
@@ -137,7 +136,8 @@ export async function DELETE(request: NextRequest) {
       currency: transaction.currency,
     }).catch((e) => console.error("Discord deletion notification error:", e));
 
-    return NextResponse.json({ success: true });
+    // The page offers to put it back (POST /api/transactions/restore)
+    return NextResponse.json({ success: true, deleted });
   } catch (error) {
     console.error("Failed to delete transaction:", error);
     return NextResponse.json({ error: "Failed to delete transaction" }, { status: 500 });

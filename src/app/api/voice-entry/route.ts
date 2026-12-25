@@ -109,6 +109,17 @@ async function transcribe(
   };
 }
 
+/**
+ * The date on the speaker's own device, since "yesterday" means theirs and the
+ * group isn't always in one time zone. Anything odd falls back to the group's.
+ */
+function speakersToday(sent: FormDataEntryValue | null): string {
+  const ours = todayString();
+  if (typeof sent !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(sent)) return ours;
+  const daysApart = Math.abs(Date.parse(sent) - Date.parse(ours)) / 86_400_000;
+  return daysApart <= 1 ? sent : ours;
+}
+
 export async function POST(request: NextRequest) {
   const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
   const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
@@ -193,10 +204,10 @@ export async function POST(request: NextRequest) {
   // ---------- 2. Parse ----------
   try {
     const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
-    const today = todayString();
+    const today = speakersToday(formData.get("today"));
 
     const message = await client.messages.create({
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       max_tokens: 4096,
       // The system prompt is long and byte-identical across calls except for
       // the date, so it caches cleanly and costs ~nothing after the first call.

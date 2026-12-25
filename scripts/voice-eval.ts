@@ -18,7 +18,7 @@ import path from "node:path";
 
 config({ path: path.join(process.cwd(), ".env"), quiet: true });
 
-const MODEL = "claude-sonnet-5-5";
+const MODEL = "claude-sonnet-5-6";
 
 const NAMES: Record<number, string> = {
   [-1]: "SPEAKER",

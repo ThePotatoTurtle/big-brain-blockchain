@@ -1,6 +1,7 @@
 import { getTransactionsPage } from "@/lib/transaction-query";
 import { filtersFromParams } from "@/lib/transaction-filters";
 import TransactionList from "@/components/TransactionList";
+import AskLedger from "@/components/AskLedger";
 
 export const dynamic = "force-dynamic";
 
@@ -22,6 +23,7 @@ export default async function TransactionsPage({
   return (
     <div className="max-w-2xl mx-auto px-4 py-6">
       <h1 className="text-lg font-bold mb-4">Transactions</h1>
+      <AskLedger />
       <TransactionList initialTransactions={transactions} initialTotal={total} initialFilters={filters} />
     </div>
   );

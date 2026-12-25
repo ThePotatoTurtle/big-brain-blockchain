@@ -221,7 +221,7 @@ export default function TripEditModal({
         </h3>
 
         {/* Date & Item */}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs text-muted mb-1">Date</label>
             <input type="date" value={date} onChange={(e) => setDate(e.target.value)}
@@ -237,7 +237,7 @@ export default function TripEditModal({
 
         {/* Category + method — expenses only */}
         {!isSettlement && (
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs text-muted mb-1">Category</label>
               <select
@@ -287,7 +287,7 @@ export default function TripEditModal({
           <>
             {/* Payers */}
             {!isMultiPayer ? (
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs text-muted mb-1">Paid by</label>
                   <select
@@ -486,7 +486,7 @@ export default function TripEditModal({
 
         {isSettlement && (
           <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs text-muted mb-1">From</label>
                 <select

@@ -9,7 +9,7 @@ import Anthropic from "@anthropic-ai/sdk";
  * person fixes that one field instead of re-checking the whole receipt.
  */
 
-export const RECEIPT_SCAN_MODEL = "claude-sonnet-5-5";
+export const RECEIPT_SCAN_MODEL = "claude-sonnet-5-6";
 
 export type LineItemField = "description" | "quantity" | "unitPrice" | "totalAmount";
 export type ReceiptField = "supplierName" | "date";

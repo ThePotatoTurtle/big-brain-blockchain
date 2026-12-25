@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { USERS } from "@/lib/users";
 import { todayString, dollarsToCents, splitEvenly, centsToDisplay } from "@/lib/utils";
@@ -9,6 +9,9 @@ import AmountChips from "./AmountChips";
 import DuplicatePrompt, { postTransaction } from "./DuplicatePrompt";
 import type { PossibleDuplicate } from "@/lib/duplicates";
 import VoiceEntryButton from "./VoiceEntryButton";
+import ItemInput from "./ItemInput";
+import type { ItemSuggestion } from "@/lib/item-suggestions";
+import { ENTRY_FORM_ID, PREFILL_EVENT, takePrefill, type EntryPrefill } from "@/lib/entry-prefill";
 import { formItemValue, type VoiceParsedEntry } from "@/lib/voice/schema";
 
 /** Compress large images (esp. PNG clipboard pastes) to JPEG ≤ 4MB */
@@ -287,6 +290,86 @@ export default function TransactionForm() {
     []
   );
 
+  /** Fill the form from another part of the site (see entry-prefill.ts). */
+  const applyPrefill = useCallback((p: EntryPrefill) => {
+    const dollars = (cents: number | undefined) =>
+      cents === undefined ? "" : (cents / 100).toFixed(2);
+
+    setVoiceNotes(p.hint ? [p.hint] : []);
+    setError("");
+    setSuccess("");
+    setPendingDuplicate(null);
+    setType(p.type);
+    setDate(todayString());
+    setItem(p.item ?? "");
+    setNotes("");
+
+    if (p.type === "settlement") {
+      setFromUserId(p.fromUserId ?? 0);
+      setToUserId(p.toUserId ?? 0);
+      setSettlementAmount(dollars(p.amountCents));
+    } else {
+      const total = p.totalCents;
+      const prefilledPayers = p.payers ?? [];
+      setTotalAmount(dollars(total));
+      setPayers(
+        prefilledPayers.length > 0
+          ? prefilledPayers.map((x) => ({
+              id: `payer-${payerIdCounter++}`,
+              userId: x.userId,
+              amount: prefilledPayers.length > 1 ? dollars(x.amountCents) : "",
+            }))
+          : [{ id: `payer-${payerIdCounter++}`, userId: 0, amount: "" }]
+      );
+      setRestaurantMode(false);
+      setPretaxAmounts({});
+
+      // Even split: the odd cents go to the payer, same as handleSplitEvenly
+      const payerId = prefilledPayers[0]?.userId;
+      const people = [...(p.people ?? [])].sort(
+        (a, b) => Number(b === payerId) - Number(a === payerId)
+      );
+      const even = total && total > 0 ? splitEvenly(total, people.length) : [];
+      const byUser = new Map<number, number | undefined>(
+        p.shares
+          ? p.shares.map((s) => [s.userId, s.amountCents])
+          : people.map((id, i) => [id, even[i]])
+      );
+      setShares(
+        USERS.map((u) => ({
+          userId: u.id,
+          included: byUser.has(u.id),
+          amount: dollars(byUser.get(u.id)),
+        }))
+      );
+    }
+    document.getElementById(ENTRY_FORM_ID)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+
+  useEffect(() => {
+    const onPrefill = () => {
+      const prefill = takePrefill();
+      if (prefill) applyPrefill(prefill);
+    };
+    window.addEventListener(PREFILL_EVENT, onPrefill);
+    // Something may already be waiting from the page we came from
+    window.dispatchEvent(new Event(PREFILL_EVENT));
+    return () => window.removeEventListener(PREFILL_EVENT, onPrefill);
+  }, [applyPrefill]);
+
+  // The split as the last picked suggestion left it. Any change since then
+  // makes a new array, so comparing the two tells whether it's been touched.
+  const pickedShares = useRef<typeof shares | null>(null);
+  const handlePickItem = (s: ItemSuggestion) => {
+    setItem(s.name);
+    // Tick last time's people, but never touch a split someone already started
+    const untouched = shares === pickedShares.current && !Object.values(pretaxAmounts).some(Boolean);
+    if (!untouched && shares.some((x) => x.included)) return;
+    const next = shares.map((x) => ({ ...x, included: s.people.includes(x.userId) }));
+    pickedShares.current = next;
+    setShares(next);
+  };
+
   const handleSplitEvenly = () => {
     const totalCents = dollarsToCents(totalAmount);
     if (totalCents === 0) return;
@@ -413,6 +496,7 @@ export default function TransactionForm() {
     setSettlementAmount("");
     setFiles([]);
     setError("");
+    setVoiceNotes([]);
   };
 
   const handleSubmit = async (confirmed = false) => {
@@ -522,7 +606,7 @@ export default function TransactionForm() {
   };
 
   return (
-    <div className="bg-card rounded-xl p-4 md:p-6 overflow-hidden relative">
+    <div id={ENTRY_FORM_ID} className="bg-card rounded-xl p-4 md:p-6 overflow-hidden relative scroll-mt-14">
       {/* Corner triangle */}
       <div
         className={`absolute top-0 left-0 w-0 h-0 border-t-[24px] border-r-[24px] border-r-transparent transition-colors ${
@@ -588,12 +672,12 @@ export default function TransactionForm() {
             <label className="block text-xs text-muted mb-1">
               {type === "settlement" ? "Method" : "Item"}
             </label>
-            <input
-              type="text"
+            <ItemInput
               value={item}
-              onChange={(e) => setItem(e.target.value)}
+              onChange={setItem}
+              onPick={handlePickItem}
               placeholder={type === "settlement" ? "Cash, e-Transfer..." : "Dinner, movies..."}
-              className="w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent"
+              suggest={type === "expense"}
             />
           </div>
         </div>

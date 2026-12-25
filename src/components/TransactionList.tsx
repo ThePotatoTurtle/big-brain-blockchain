@@ -1,13 +1,18 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
+import { useRouter } from "next/navigation";
 import type { TransactionWithDetails } from "@/lib/types";
 import TransactionCard from "./TransactionCard";
 import EditReceiptModal from "./EditReceiptModal";
-import { centsToDisplay, dollarsToCents, splitEvenly } from "@/lib/utils";
-import { USERS } from "@/lib/users";
+import { centsToDisplay, dollarsToCents, formatDate, splitEvenly } from "@/lib/utils";
+import { resolveSplit } from "@/lib/entry-split";
+import { requestPrefill } from "@/lib/entry-prefill";
+import { USERS, getUserById } from "@/lib/users";
 import { isReceiptNotes } from "@/lib/receipt";
 import AmountChips from "./AmountChips";
+import UndoToast from "./UndoToast";
+import type { DeletedEntry } from "@/lib/restore";
 import TransactionFilterBar from "./TransactionFilterBar";
 import { filtersToQuery, hasActiveFilters, type TransactionFilters } from "@/lib/transaction-filters";
 
@@ -179,6 +184,7 @@ export default function TransactionList({
   initialTotal: number;
   initialFilters?: TransactionFilters;
 }) {
+  const router = useRouter();
   const [transactions, setTransactions] =
     useState<TransactionWithDetails[]>(initialTransactions);
   const [total, setTotal] = useState(initialTotal);
@@ -190,6 +196,8 @@ export default function TransactionList({
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TransactionWithDetails | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [undoEntries, setUndoEntries] = useState<DeletedEntry[] | null>(null);
+  const closeUndo = useCallback(() => setUndoEntries(null), []);
 
   // Edit state — receipt entries get their own modal
   const [editTarget, setEditTarget] = useState<TransactionWithDetails | null>(null);
@@ -283,6 +291,32 @@ export default function TransactionList({
     }
   }, []);
 
+  // "Add again": the same entry, dated today, waiting in the New Entry form
+  const handleRepeatClick = useCallback(
+    (t: TransactionWithDetails) => {
+      const hint = `Copied from ${t.item} (${formatDate(t.date)}). Check the amount before adding it.`;
+      if (t.type === "settlement") {
+        const from = t.lines.find((l) => l.amount > 0);
+        const to = t.lines.find((l) => l.amount < 0);
+        requestPrefill({
+          type: "settlement",
+          // "Danny paid Andy" is written by the server; it would go stale if the names change
+          item: t.item === `${getUserById(from?.userId ?? 0)?.name} paid ${getUserById(to?.userId ?? 0)?.name}` ? undefined : t.item,
+          hint,
+          fromUserId: from?.userId,
+          toUserId: to?.userId,
+          amountCents: from?.amount,
+        });
+      } else {
+        const { payers, shares } = resolveSplit(t);
+        const totalCents = payers.reduce((sum, p) => sum + p.amountCents, 0);
+        requestPrefill({ type: "expense", item: t.item, hint, totalCents, payers, shares });
+      }
+      router.push("/");
+    },
+    [router]
+  );
+
   const confirmDelete = useCallback(async () => {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -297,6 +331,8 @@ export default function TransactionList({
         alert(data.error ?? "Failed to delete");
         return;
       }
+      const data = await res.json();
+      setUndoEntries(data.deleted ?? null);
       setTransactions((prev) => prev.filter((t) => t.id !== deleteTarget.id));
       setTotal((prev) => prev - 1);
     } catch (err) {
@@ -468,7 +504,7 @@ export default function TransactionList({
         )}
 
         {transactions.map((t) => (
-          <TransactionCard key={t.id} transaction={t} onDelete={handleDeleteClick} onEdit={handleEditClick} />
+          <TransactionCard key={t.id} transaction={t} onDelete={handleDeleteClick} onEdit={handleEditClick} onRepeat={handleRepeatClick} />
         ))}
 
         {hasMore && (
@@ -487,6 +523,15 @@ export default function TransactionList({
         )}
       </div>
 
+      {undoEntries && (
+        <UndoToast
+          key={undoEntries[0].id}
+          entries={undoEntries}
+          onRestored={() => reload(filters, Math.max(transactions.length + 1, 20))}
+          onDone={closeUndo}
+        />
+      )}
+
       {/* Delete confirmation modal */}
       {deleteTarget && (
         <div
@@ -499,7 +544,7 @@ export default function TransactionList({
           >
             <h3 className="text-base font-semibold">Delete transaction?</h3>
             <p className="text-sm text-muted">
-              This will permanently delete{" "}
+              This will delete{" "}
               <span className="text-foreground font-medium">{deleteTarget.item}</span>
               {deleteTarget.totalAmountCents != null && (
                 <> ({centsToDisplay(deleteTarget.totalAmountCents)})</>
@@ -553,7 +598,7 @@ export default function TransactionList({
             <h3 className="text-base font-semibold">Edit {ef.type === "settlement" ? "settlement" : "expense"}</h3>
 
             {/* Date & Item */}
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs text-muted mb-1">Date</label>
                 <input
@@ -591,7 +636,7 @@ export default function TransactionList({
               <>
                 {/* Payers */}
                 {!editIsMultiPayer && (
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs text-muted mb-1">Paid by</label>
                       <select
@@ -788,7 +833,7 @@ export default function TransactionList({
 
             {ef.type === "settlement" && (
               <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs text-muted mb-1">From</label>
                     <select

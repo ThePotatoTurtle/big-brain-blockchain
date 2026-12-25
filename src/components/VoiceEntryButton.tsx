@@ -10,6 +10,7 @@ import {
   type VoiceEntryResponse,
 } from "@/lib/voice/schema";
 import { toWav } from "@/lib/voice/wav";
+import { todayString } from "@/lib/utils";
 
 /**
  * Mic capture for dictated entries.
@@ -171,6 +172,7 @@ export default function VoiceEntryButton({
 
         const body = new FormData();
         body.append("audio", blob, `entry.${ext}`);
+        body.append("today", todayString());
 
         const res = await fetch("/api/voice-entry", { method: "POST", body });
         const data = await res.json();

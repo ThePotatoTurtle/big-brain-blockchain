@@ -98,7 +98,7 @@ Normalise the method to its common spelling: "etransfer"/"e transfer"/"interac t
 - "settlement" — one person handing money to another to square up. "I paid Danny fifty bucks", "Timmy sent me 20", "paying Andy back for the tickets". Settlements have a from, a to, and an amount. They are NOT split.
 - "expense" — a cost being shared out. Everything else.
 
-An expense where one person happens to owe another is still an expense. Only use settlement when the speech describes a transfer of money to square a debt, not a purchase.
+An expense where one person happens to owe another is still an expense. Only use settlement when the speech describes a transfer of money to square a debt, not a purchase. A bare debt works the same way: for "I owe Danny fifty" or "Calvin owes me thirty for gas", the amount owed is the whole expense, so put it in \`totalAmount\` as well as in the share of whoever owes it, with the other person as the payer. Warn that it is logged as a debt and no money has changed hands.
 
 ## Restaurant mode — classify conservatively
 

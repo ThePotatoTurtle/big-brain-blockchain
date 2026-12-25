@@ -10,7 +10,9 @@
     "postinstall": "prisma generate",
     "voice-eval": "tsx scripts/voice-eval.ts",
     "receipt-eval": "tsx scripts/receipt-eval.ts",
-    "review-preview": "tsx scripts/review-preview.ts"
+    "review-preview": "tsx scripts/review-preview.ts",
+    "ask-eval": "tsx scripts/ask-eval.ts",
+    "ledger-check": "tsx scripts/ledger-check.ts"
   },
   "prisma": {
     "seed": "npx tsx prisma/seed.ts"

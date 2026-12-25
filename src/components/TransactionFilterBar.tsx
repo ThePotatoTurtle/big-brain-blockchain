@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { USERS } from "@/lib/users";
-import { hasActiveFilters, type TransactionFilters } from "@/lib/transaction-filters";
+import { filtersToQuery, hasActiveFilters, type TransactionFilters } from "@/lib/transaction-filters";
 
 type DatePreset = "all" | "this-month" | "last-month" | "this-year" | "custom";
 
@@ -61,7 +61,7 @@ export default function TransactionFilterBar({
         aria-label="Search transactions"
         className={`w-full ${fieldClass}`}
       />
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
         <select
           value={filters.userId ?? 0}
           onChange={(e) => onChange({ ...filters, userId: Number(e.target.value) || undefined, id: undefined })}
@@ -95,7 +95,7 @@ export default function TransactionFilterBar({
             onChange({ ...filters, from: range.from, to: range.to, id: undefined });
           }}
           aria-label="Filter by date"
-          className={`min-w-0 ${fieldClass} ${preset === "all" ? "text-muted" : ""}`}
+          className={`min-w-0 max-sm:col-span-2 ${fieldClass} ${preset === "all" ? "text-muted" : ""}`}
         >
           <option value="all">All time</option>
           <option value="this-month">This month</option>
@@ -105,7 +105,7 @@ export default function TransactionFilterBar({
         </select>
       </div>
       {preset === "custom" && (
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-2">
           <input
             type="date"
             value={filters.from ?? ""}
@@ -124,8 +124,8 @@ export default function TransactionFilterBar({
           />
         </div>
       )}
-      {active && (
-        <div className="flex items-center justify-between text-xs text-muted px-1">
+      <div className="flex items-center gap-4 text-xs text-muted px-1">
+        {active && (
           <span>
             {loading
               ? "Searching..."
@@ -133,6 +133,15 @@ export default function TransactionFilterBar({
                 ? "Showing one entry"
                 : `${total} ${total === 1 ? "result" : "results"}`}
           </span>
+        )}
+        <a
+          href={`/api/export?${filtersToQuery(filters)}`}
+          className="ml-auto hover:text-foreground hover:underline"
+          title={active ? "Download these entries as a spreadsheet" : "Download every entry as a spreadsheet"}
+        >
+          Download CSV
+        </a>
+        {active && (
           <button
             onClick={() => {
               setCustomOpen(false);
@@ -142,8 +151,8 @@ export default function TransactionFilterBar({
           >
             Clear filters
           </button>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

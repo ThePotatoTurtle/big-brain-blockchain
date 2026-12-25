@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { USERS } from "@/lib/users";
+import { GROUP_TIME_ZONE } from "@/lib/utils";
 import { UNCATEGORISED, countsAsSpending } from "@/lib/categories";
 import type { TripTransferSummary } from "@/lib/types";
 
@@ -64,7 +65,6 @@ export interface ReviewStats {
   chart: { dates: string[]; byUser: Record<number, number[]> };
 }
 
-const TIME_ZONE = "America/Vancouver";
 const MONTHS_OF_CHART_FOR_A_MONTH = 6;
 
 const iso = (d: Date) => d.toISOString().split("T")[0];
@@ -93,7 +93,7 @@ export function yearPeriod(year: number): ReviewPeriod {
 
 function nowParts(now: Date): { year: number; month: number } {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: TIME_ZONE,
+    timeZone: GROUP_TIME_ZONE,
     year: "numeric",
     month: "2-digit",
   }).formatToParts(now);
@@ -115,7 +115,7 @@ export function previousYear(now = new Date()): number {
 }
 
 /** "Matsuyama Dinner" and "matsuyama" are the same place. */
-function placeKey(item: string): string {
+export function placeKey(item: string): string {
   return item
     .toLowerCase()
     .replace(/[^a-z0-9& ]+/g, " ")

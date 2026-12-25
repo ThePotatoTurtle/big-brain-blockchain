@@ -8,6 +8,8 @@ import type { TransactionWithDetails } from "@/lib/types";
 import TripEntryForm from "./TripEntryForm";
 import TripEditModal from "./TripEditModal";
 import TripBalanceChart, { type TripHistoryPoint } from "./TripBalanceChart";
+import UndoToast from "../UndoToast";
+import type { DeletedEntry } from "@/lib/restore";
 import TransactionCard from "@/components/TransactionCard";
 import ReceiptForm from "@/components/ReceiptForm";
 import EditReceiptModal from "@/components/EditReceiptModal";
@@ -46,6 +48,8 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
   // Delete modal
   const [deleteTarget, setDeleteTarget] = useState<TransactionWithDetails | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [undoEntries, setUndoEntries] = useState<DeletedEntry[] | null>(null);
+  const closeUndo = useCallback(() => setUndoEntries(null), []);
 
   // Edit modals (receipt entries get the item-splitting UI)
   const [editTarget, setEditTarget] = useState<TransactionWithDetails | null>(null);
@@ -127,6 +131,8 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
         alert(data.error ?? "Failed to delete");
         return;
       }
+      const data = await res.json();
+      setUndoEntries(data.deleted ?? null);
       refresh();
     } catch {
       alert("Failed to delete entry");
@@ -697,6 +703,10 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
         </div>
       )}
 
+      {undoEntries && (
+        <UndoToast key={undoEntries[0].id} entries={undoEntries} onRestored={refresh} onDone={closeUndo} />
+      )}
+
       {/* ---- Delete confirmation modal ---- */}
       {deleteTarget && (
         <div
@@ -718,7 +728,7 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
                 </>
               ) : (
                 <>
-                  This will permanently delete{" "}
+                  This will delete{" "}
                   <span className="text-foreground font-medium">{deleteTarget.item}</span> and
                   update trip balances.
                 </>

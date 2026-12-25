@@ -38,8 +38,9 @@ interface SettlementNotification extends TripContext {
   imageUrls?: string[];
 }
 
+/** An entry deleted, or put back by the Undo that follows a delete. */
 interface DeletionNotification extends TripContext {
-  type: "deletion";
+  type: "deletion" | "restored";
   item: string;
   transactionType: "expense" | "settlement";
   totalAmountCents: number | null;
@@ -384,6 +385,7 @@ function buildSettlementEmbed(
 /* ------------------------------- deletions ------------------------------ */
 
 function buildDeletionEmbed(data: DeletionNotification): DiscordEmbed {
+  const restored = data.type === "restored";
   const what =
     data.transactionType === "settlement"
       ? "settlement"
@@ -396,10 +398,10 @@ function buildDeletionEmbed(data: DeletionNotification): DiscordEmbed {
       : "";
 
   return {
-    author: label(`Deleted ${what}`, data.tripName),
-    title: `~~${escFit(data.item, 250)}~~`,
+    author: label(`${restored ? "Restored" : "Deleted"} ${what}`, data.tripName),
+    title: restored ? escFit(data.item, 250) : `~~${escFit(data.item, 250)}~~`,
     description: `${amount}${prettyDate(data.date)}`,
-    color: COLOR.deleted,
+    color: restored ? COLOR.edited : COLOR.deleted,
     fields: [],
     footer: footerOf(data.tripName ? [data.currency ?? "CAD"] : []),
   };
@@ -607,6 +609,7 @@ async function maybeBalanceGraph(
 export function buildNotificationEmbed(data: TransactionNotification): DiscordEmbed {
   switch (data.type) {
     case "deletion":
+    case "restored":
       return buildDeletionEmbed(data);
     case "conversion":
       return buildConversionEmbed(data);

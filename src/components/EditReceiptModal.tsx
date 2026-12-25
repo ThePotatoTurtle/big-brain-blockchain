@@ -206,7 +206,7 @@ export default function EditReceiptModal({
         </h3>
 
         {/* Date & Item */}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs text-muted mb-1">Date</label>
             <input type="date" value={date} onChange={(e) => setDate(e.target.value)}
@@ -221,7 +221,7 @@ export default function EditReceiptModal({
 
         {/* Trip fields */}
         {trip && (
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs text-muted mb-1">Category</label>
               <select
@@ -269,7 +269,7 @@ export default function EditReceiptModal({
 
         {/* Payers + Total */}
         {!isMultiPayer ? (
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs text-muted mb-1">Paid by</label>
               <select value={primaryPayerId} onChange={(e) => setPayers([{ ...payers[0], userId: Number(e.target.value) }])}

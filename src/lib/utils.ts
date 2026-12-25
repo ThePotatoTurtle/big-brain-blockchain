@@ -76,10 +76,21 @@ export function formatDate(dateStr: string): string {
   });
 }
 
+/** Where the group lives. "Today" on the server means today here. */
+export const GROUP_TIME_ZONE = "America/Vancouver";
+
 /**
- * Get today's date as YYYY-MM-DD string.
+ * Today's date as YYYY-MM-DD. In the browser that is the device's own calendar
+ * day; on the server it is the group's. Never the UTC day, which is already
+ * tomorrow in Vancouver from late afternoon on.
  */
-export function todayString(): string {
-  const now = new Date();
-  return now.toISOString().split("T")[0];
+export function todayString(now = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: typeof window === "undefined" ? GROUP_TIME_ZONE : undefined,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
 }

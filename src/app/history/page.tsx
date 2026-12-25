@@ -1,7 +1,10 @@
 import { prisma } from "@/lib/db";
 import { USERS } from "@/lib/users";
 import type { BalanceHistoryPoint } from "@/lib/types";
+import { todayString } from "@/lib/utils";
 import BalanceChart from "@/components/BalanceChart";
+import BalanceRace from "@/components/BalanceRace";
+import HistoryTabs from "@/components/HistoryTabs";
 
 async function getHistoryData(): Promise<BalanceHistoryPoint[]> {
   const transactions = await prisma.transaction.findMany({
@@ -44,8 +47,12 @@ export default async function HistoryPage() {
 
   return (
     <div className="max-w-4xl mx-auto px-4 py-6">
-      <h1 className="text-lg font-bold mb-4">Balance History</h1>
-      <BalanceChart data={data} />
+      <h1 className="sr-only">Balance History</h1>
+      <div className="space-y-4">
+        <HistoryTabs active="balances" />
+        <BalanceChart data={data} />
+        <BalanceRace data={data} today={todayString()} />
+      </div>
     </div>
   );
 }

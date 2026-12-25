@@ -4,16 +4,37 @@ import { useState } from "react";
 import type { Balance } from "@/lib/types";
 import { centsToDisplay } from "@/lib/utils";
 import PersonStatementPanel from "./PersonStatementPanel";
+import TurnPanel, { type TurnTabId } from "./TurnPanel";
 
 export default function BalanceDisplay({ balances }: { balances: Balance[] }) {
   const [statementFor, setStatementFor] = useState<Balance | null>(null);
+  const [turnTab, setTurnTab] = useState<TurnTabId | null>(null);
   const maxAbs = Math.max(...balances.map((b) => Math.abs(b.balanceCents)), 1);
 
   return (
     <div className="bg-card rounded-xl p-4 md:p-6">
-      <h2 className="text-sm font-semibold text-muted uppercase tracking-wider mb-4">
-        Balances
-      </h2>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-sm font-semibold text-muted uppercase tracking-wider">
+          Balances
+        </h2>
+        <div className="flex gap-2 -my-1">
+          {(
+            [
+              ["settle", "Settle up"],
+              ["turn", "Who's paying?"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setTurnTab(id)}
+              className="px-3 py-1.5 text-xs font-medium text-accent bg-accent/10 rounded-full hover:bg-accent/20 transition-colors"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
       <div>
         {balances.map((b) => {
           const pct = Math.abs(b.balanceCents) / maxAbs;
@@ -75,6 +96,7 @@ export default function BalanceDisplay({ balances }: { balances: Balance[] }) {
       {statementFor && (
         <PersonStatementPanel person={statementFor} onClose={() => setStatementFor(null)} />
       )}
+      {turnTab && <TurnPanel balances={balances} initialTab={turnTab} onClose={() => setTurnTab(null)} />}
     </div>
   );
 }
