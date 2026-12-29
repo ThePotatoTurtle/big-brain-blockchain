@@ -2,7 +2,8 @@
 
 import type { TransactionWithDetails } from "@/lib/types";
 import { centsToDisplay, formatDate } from "@/lib/utils";
-import { getUserById } from "@/lib/users";
+import { getUserById, getUserColor } from "@/lib/users";
+import { CategoryChip } from "./CategorySelect";
 
 /** Currency-aware formatting (JPY = whole yen; default CAD cents). */
 function fmtCur(n: number, currency?: string): string {
@@ -17,16 +18,20 @@ export default function TransactionCard({
   onDelete,
   onEdit,
   onRepeat,
+  onCategory,
 }: {
   transaction: TransactionWithDetails;
   onDelete?: (id: number) => void;
   onEdit?: (t: TransactionWithDetails) => void;
   onRepeat?: (t: TransactionWithDetails) => void;
+  /** When set, the category can be changed right on the card (main ledger). */
+  onCategory?: (id: number, category: string | null) => void;
 }) {
   // Trip-close transfer entries get a fully distinct card
   if (t.transfer) return <TripTransferCard transfer={t.transfer} date={t.date} />;
 
   const isSettlement = t.type === "settlement";
+  const editableCategory = !!onCategory && !isSettlement;
 
   // Currency-aware amount formatting (JPY = whole yen; default CAD cents)
   const fmt = (n: number) => fmtCur(n, t.currency);
@@ -67,7 +72,7 @@ export default function TransactionCard({
       />
       {/* Header */}
       <div className="flex items-start justify-between">
-        <div>
+        <div className="min-w-0 wrap-anywhere">
           <p className="text-sm font-semibold">{t.item}</p>
           <p className="text-xs text-muted">{formatDate(t.date)}</p>
         </div>
@@ -75,7 +80,7 @@ export default function TransactionCard({
           {onRepeat && (
             <button
               onClick={() => onRepeat(t)}
-              className="w-5 h-5 flex items-center justify-center rounded-full text-muted hover:text-accent hover:bg-accent/20 transition-colors"
+              className="w-7 h-7 flex items-center justify-center rounded-full text-muted hover:text-accent hover:bg-accent/20 transition-colors"
               aria-label="Add again"
               title="Add again"
             >
@@ -87,7 +92,7 @@ export default function TransactionCard({
           {onEdit && (
             <button
               onClick={() => onEdit(t)}
-              className="w-5 h-5 flex items-center justify-center rounded-full text-muted hover:text-accent hover:bg-accent/20 transition-colors"
+              className="w-7 h-7 flex items-center justify-center rounded-full text-muted hover:text-accent hover:bg-accent/20 transition-colors"
               aria-label="Edit transaction"
             >
               <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
@@ -98,7 +103,7 @@ export default function TransactionCard({
           {onDelete && (
             <button
               onClick={() => onDelete(t.id)}
-              className="w-5 h-5 flex items-center justify-center rounded-full text-muted hover:text-negative hover:bg-negative/20 transition-colors"
+              className="w-7 h-7 flex items-center justify-center rounded-full text-muted hover:text-negative hover:bg-negative/20 transition-colors"
               aria-label="Delete transaction"
             >
               <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
@@ -112,13 +117,13 @@ export default function TransactionCard({
       {/* Settlement display */}
       {isSettlement && fromLine && toLine && (
         <div className="flex items-center gap-2 text-sm">
-          <span style={{ color: fromLine.color }} className="font-medium">
+          <span style={{ color: getUserColor(fromLine.userId) }} className="font-medium">
             {fromLine.userName}
           </span>
           <svg className="w-4 h-4 text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5l7 7m0 0l-7 7m7-7H3" />
           </svg>
-          <span style={{ color: toLine.color }} className="font-medium">
+          <span style={{ color: getUserColor(toLine.userId) }} className="font-medium">
             {toLine.userName}
           </span>
           <span className="ml-auto font-mono font-semibold">
@@ -166,7 +171,7 @@ export default function TransactionCard({
               {payerLines.map((l, i) => (
                 <span key={l.userId}>
                   {i > 0 && "; "}
-                  <span style={{ color: l.color }} className="font-medium">
+                  <span style={{ color: getUserColor(l.userId) }} className="font-medium">
                     {l.userName}
                   </span>{" "}
                   paid <span className="font-mono">{fmt(l.amount)}</span>
@@ -179,7 +184,7 @@ export default function TransactionCard({
               {payerLines.map((l, i) => (
                 <span key={l.userId}>
                   {i > 0 && " & "}
-                  <span style={{ color: l.color }} className="font-medium">
+                  <span style={{ color: getUserColor(l.userId) }} className="font-medium">
                     {l.userName}
                   </span>
                 </span>
@@ -193,7 +198,6 @@ export default function TransactionCard({
             </div>
           )}
           {t.lines.map((l, i) => {
-            const user = getUserById(l.userId);
             return (
               <div key={i} className="flex items-center gap-2 text-sm">
                 <div
@@ -215,10 +219,13 @@ export default function TransactionCard({
         </div>
       )}
 
-      {/* Trip metadata chips */}
-      {(t.category || t.paymentMethod || (t.currency && t.currency !== "CAD")) && (
+      {/* Category and trip metadata chips */}
+      {(editableCategory || t.category || t.paymentMethod || (t.currency && t.currency !== "CAD")) && (
         <div className="flex gap-1.5 flex-wrap">
-          {t.category && (
+          {editableCategory && (
+            <CategoryChip value={t.category ?? ""} onChange={(c) => onCategory(t.id, c || null)} />
+          )}
+          {!editableCategory && t.category && (
             <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-background text-muted">
               {t.category}
             </span>
@@ -238,7 +245,7 @@ export default function TransactionCard({
 
       {/* Notes */}
       {t.notes && (
-        <p className="text-xs text-muted italic whitespace-pre-line">{t.notes}</p>
+        <p className="text-xs text-muted italic whitespace-pre-line wrap-anywhere">{t.notes}</p>
       )}
 
       {/* Attachments */}

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { USERS } from "@/lib/users";
+import { USERS, getUserColor } from "@/lib/users";
 import {
   resolveSpeaker,
   needsPayerChoice,
@@ -403,7 +403,7 @@ export default function VoiceEntryButton({
                     type="button"
                     onClick={() => choosePerson(u.id)}
                     className="px-2.5 py-1 rounded-full text-xs font-medium transition-opacity hover:opacity-80"
-                    style={{ backgroundColor: u.color + "20", color: u.color }}
+                    style={{ backgroundColor: getUserColor(u.id) + "20", color: getUserColor(u.id) }}
                   >
                     {u.name}
                   </button>

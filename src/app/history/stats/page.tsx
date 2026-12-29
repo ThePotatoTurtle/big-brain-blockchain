@@ -1,5 +1,6 @@
 import Link from "next/link";
 import HistoryTabs from "@/components/HistoryTabs";
+import CategoryTrends from "@/components/CategoryTrends";
 import { getGroupStats, type GroupStats } from "@/lib/group-stats";
 import { USERS, getUserById } from "@/lib/users";
 import { formatDate } from "@/lib/utils";
@@ -59,7 +60,7 @@ function awards(s: GroupStats): { icon: string; title: string; who: string; why:
       icon: "🏦",
       title: "The Bank",
       who: nameOf(bank.userId),
-      why: `Fronted ${dollars(bank.frontedCents - bank.shareCents)} more than they used`,
+      why: `${dollars(bank.frontedCents - bank.shareCents)} above own share`,
     });
   }
   const there = top((p) => p.entries);
@@ -68,7 +69,7 @@ function awards(s: GroupStats): { icon: string; title: string; who: string; why:
       icon: "📍",
       title: "Always There",
       who: names((p) => p.entries),
-      why: `In on ${there.entries} of ${s.entries} expenses`,
+      why: `${there.entries} / ${s.entries} expenses`,
     });
   }
   const red = top((p) => p.daysInDebt);
@@ -77,7 +78,7 @@ function awards(s: GroupStats): { icon: string; title: string; who: string; why:
       icon: "🩸",
       title: "Seeing Red",
       who: names((p) => p.daysInDebt),
-      why: `Below zero on ${Math.round((100 * red.daysInDebt) / red.days)}% of days`,
+      why: `${Math.round((100 * red.daysInDebt) / red.days)}% of days below zero`,
     });
   }
   const pair = s.pairs[0];
@@ -88,11 +89,11 @@ function awards(s: GroupStats): { icon: string; title: string; who: string; why:
       title: "Inseparable",
       who: `${nameOf(pair.a)} & ${nameOf(pair.b)}`,
       why:
-        `Shared ${pair.count} expenses` +
+        `${pair.count} shared expenses` +
         (level.length === 1
-          ? `, level with ${nameOf(level[0].a)} & ${nameOf(level[0].b)}`
+          ? ` · Tied with ${nameOf(level[0].a)} & ${nameOf(level[0].b)}`
           : level.length > 1
-            ? `, level with ${level.length} other pairs`
+            ? ` · ${level.length + 1} pairs tied`
             : ""),
     });
   }
@@ -171,6 +172,7 @@ export default async function StatsPage({
             ))}
           </div>
 
+          <CategoryTrends report={s.categoryReport} key={s.categoryReport.year} />
           <Card title="Awards">
             <div className="grid grid-cols-2 gap-2 sm:gap-3">
               {titles.map((a) => {
@@ -197,7 +199,14 @@ export default async function StatsPage({
         </>
       )}
 
-      <Card title="Month by month" note="The number is how many expenses, a brighter square is more dollars. Pick a month to see its entries.">
+      <Card title="Expenses by month">
+        <div className="flex items-center justify-end gap-1 text-[11px] text-muted mb-2">
+          Less spent
+          {[0, 0.1, 0.35, 0.65, 1].map(n => (
+            <span key={n} aria-hidden className="size-3 rounded-sm" style={{ backgroundColor: heat(n, 1) }} />
+          ))}
+          More spent
+        </div>
         <div className="grid gap-1" style={{ gridTemplateColumns: "2.25rem repeat(12, minmax(0, 1fr))" }}>
           <span />
           {MONTHS.map((m, i) => (
@@ -235,7 +244,7 @@ export default async function StatsPage({
 
       {s.entries > 0 && (
         <>
-          <Card title="Who goes out with whom" note="Expenses each two people were both in on.">
+          <Card title="Shared expenses by pair">
             <div className="grid gap-1" style={{ gridTemplateColumns: "3.25rem repeat(7, minmax(0, 1fr))" }}>
               <span />
               {USERS.map((u) => (
@@ -266,7 +275,9 @@ export default async function StatsPage({
             </div>
           </Card>
 
-          <Card title="Paid up front vs. own share">
+          <Card title="Paid up front vs. own share" note={s.estimatedSplits
+            ? `${s.estimatedSplits} estimated ${s.estimatedSplits === 1 ? "split" : "splits"}`
+            : undefined}>
             <div className="flex gap-4 text-xs text-muted mb-3">
               <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded-sm bg-accent" />Paid up front</span>
               <span className="flex items-center gap-1.5"><span className="w-3 h-2 rounded-sm bg-muted" />Own share</span>
@@ -297,7 +308,7 @@ export default async function StatsPage({
           </Card>
 
           {places.length > 0 && (
-            <Card title="The usuals" note="Things that keep coming up, by how many different days.">
+            <Card title="Recurring items">
               <ol className="space-y-1">
                 {places.map((p, i) => (
                   <li key={p.name}>
@@ -311,7 +322,7 @@ export default async function StatsPage({
                         <span className="block text-xs text-muted">Last {formatDate(p.lastDate)}</span>
                       </span>
                       <span className="text-right shrink-0">
-                        <span className="block font-semibold">{p.count}×</span>
+                        <span className="block font-semibold">{p.count} days</span>
                         <span className="block font-mono text-xs text-muted">{dollars(p.amountCents)}</span>
                       </span>
                     </Link>

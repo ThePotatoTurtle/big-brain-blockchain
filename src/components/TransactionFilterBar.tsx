@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { USERS } from "@/lib/users";
+import { CATEGORIES } from "@/lib/categories";
 import { filtersToQuery, hasActiveFilters, type TransactionFilters } from "@/lib/transaction-filters";
 
 type DatePreset = "all" | "this-month" | "last-month" | "this-year" | "custom";
@@ -50,6 +51,7 @@ export default function TransactionFilterBar({
   const [customOpen, setCustomOpen] = useState(matchPreset(filters) === "custom");
   const preset: DatePreset = customOpen ? "custom" : matchPreset(filters);
   const active = hasActiveFilters(filters);
+  const wideCategory = (filters.category?.length ?? 0) > 13 ? "max-[470px]:col-span-2" : "";
 
   return (
     <div className="bg-card rounded-xl p-3 space-y-2">
@@ -61,7 +63,7 @@ export default function TransactionFilterBar({
         aria-label="Search transactions"
         className={`w-full ${fieldClass}`}
       />
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+      <div className="grid grid-cols-2 gap-2">
         <select
           value={filters.userId ?? 0}
           onChange={(e) => onChange({ ...filters, userId: Number(e.target.value) || undefined, id: undefined })}
@@ -76,7 +78,12 @@ export default function TransactionFilterBar({
         <select
           value={filters.type ?? ""}
           onChange={(e) =>
-            onChange({ ...filters, type: (e.target.value || undefined) as TransactionFilters["type"], id: undefined })
+            onChange({
+              ...filters,
+              type: (e.target.value || undefined) as TransactionFilters["type"],
+              category: e.target.value === "settlement" ? undefined : filters.category,
+              id: undefined,
+            })
           }
           aria-label="Filter by type"
           className={`min-w-0 ${fieldClass} ${filters.type ? "" : "text-muted"}`}
@@ -84,6 +91,25 @@ export default function TransactionFilterBar({
           <option value="">All types</option>
           <option value="expense">Expenses</option>
           <option value="settlement">Settlements</option>
+        </select>
+        <select
+          value={filters.category ?? ""}
+          onChange={(e) =>
+            onChange({
+              ...filters,
+              type: e.target.value && filters.type === "settlement" ? undefined : filters.type,
+              category: (e.target.value || undefined) as TransactionFilters["category"],
+              id: undefined,
+            })
+          }
+          aria-label="Filter by category"
+          className={`min-w-0 ${wideCategory} ${fieldClass} ${filters.category ? "" : "text-muted"}`}
+        >
+          <option value="">Any category</option>
+          {CATEGORIES.map((c) => (
+            <option key={c} value={c}>{c}</option>
+          ))}
+          <option value="none">No category</option>
         </select>
         <select
           value={preset}
@@ -95,7 +121,7 @@ export default function TransactionFilterBar({
             onChange({ ...filters, from: range.from, to: range.to, id: undefined });
           }}
           aria-label="Filter by date"
-          className={`min-w-0 max-sm:col-span-2 ${fieldClass} ${preset === "all" ? "text-muted" : ""}`}
+          className={`min-w-0 ${wideCategory} ${fieldClass} ${preset === "all" ? "text-muted" : ""}`}
         >
           <option value="all">All time</option>
           <option value="this-month">This month</option>
@@ -129,7 +155,7 @@ export default function TransactionFilterBar({
           <span>
             {loading
               ? "Searching..."
-              : filters.id
+              : filters.id && total === 1
                 ? "Showing one entry"
                 : `${total} ${total === 1 ? "result" : "results"}`}
           </span>

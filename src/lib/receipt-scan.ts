@@ -217,7 +217,7 @@ export async function scanReceipt(
     ],
   });
 
-  if (message.stop_reason === "refusal") throw new ReceiptUnreadableError("Could not read this receipt");
+  if (message.stop_reason !== "end_turn") throw new ReceiptUnreadableError("Could not read this receipt");
 
   const textBlock = message.content.find((b) => b.type === "text");
   if (!textBlock || textBlock.type !== "text") throw new ReceiptUnreadableError("Could not parse receipt");

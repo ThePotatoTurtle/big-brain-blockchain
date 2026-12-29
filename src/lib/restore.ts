@@ -1,7 +1,7 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { lockOpenTrip } from "@/lib/trip-lock";
 import { prisma } from "@/lib/db";
 import { Prisma } from "@/generated/prisma/client";
-import { getUserById } from "@/lib/users";
-import { validateZeroSum } from "@/lib/transactions";
 
 /**
  * Undo for deletes. Deleting hands back a full copy of what was removed; the
@@ -9,6 +9,7 @@ import { validateZeroSum } from "@/lib/transactions";
  * Nothing extra is stored, so there is no trash to empty.
  */
 export interface DeletedEntry {
+  undo?: { expires: number; signature: string }; // carried on the first entry
   id: number;
   date: string; // YYYY-MM-DD
   type: "expense" | "settlement";
@@ -30,20 +31,41 @@ export interface DeletedEntry {
   attachments: { fileUrl: string; fileName: string }[];
 }
 
+// The browser returns the snapshot verbatim. Authenticate the entire ordered
+// batch, including the expiry, so no field or conversion half can be changed.
+function signSnapshot(entries: DeletedEntry[], expires: number) {
+  const secret = process.env.DIRECT_DATABASE_URL || process.env.DATABASE_URL;
+  if (!secret) throw new Error("Missing database configuration for undo");
+  return createHmac("sha256", secret)
+    .update("ledger-undo-v1\0")
+    .update(JSON.stringify([expires, entries]))
+    .digest();
+}
+
 /**
  * Delete entries and return a copy of them. One transaction, so an edit can't
  * slip in between the copy and the delete.
  */
-export async function deleteWithSnapshot(where: Prisma.TransactionWhereInput): Promise<DeletedEntry[]> {
-  return prisma.$transaction(
-    async (tx) => {
-      const deleted = await snapshotEntries(tx, where);
-      // Lines and attachments go with them (cascade)
-      await tx.transaction.deleteMany({ where });
-      return deleted;
-    },
-    { isolationLevel: "RepeatableRead" }
-  );
+export async function deleteWithSnapshot(entry: {
+  id: number;
+  tripId: string | null;
+  conversionBatchId: string | null;
+}): Promise<DeletedEntry[]> {
+  return prisma.$transaction(async (tx) => {
+    const { id, tripId, conversionBatchId } = entry;
+    await lockOpenTrip(tx, tripId);
+    // Take the same parent lock as PUT before reading the child rows.
+    const locked = await tx.$queryRaw`SELECT id FROM "Transaction" WHERE id = ${id} FOR UPDATE`;
+    if (!Array.isArray(locked) || !locked.length) return [];
+    const where = { tripId, conversionBatchId, ...(conversionBatchId ? {} : { id }) };
+    const deleted = await snapshotEntries(tx, where);
+    if (!deleted.some((e) => e.id === id)) return [];
+    const expires = Date.now() + 5 * 60_000;
+    deleted[0].undo = { expires, signature: signSnapshot(deleted, expires).toString("hex") };
+    // Lines and attachments go with them (cascade)
+    await tx.transaction.deleteMany({ where });
+    return deleted;
+  });
 }
 
 async function snapshotEntries(
@@ -84,20 +106,14 @@ async function snapshotEntries(
 /** What's wrong with a restore request, or null if it can go ahead. */
 export function checkRestorable(entries: DeletedEntry[]): string | null {
   if (!Array.isArray(entries) || entries.length === 0) return "Nothing to restore";
-  // One delete removes one entry, or the linked halves of one conversion
-  const [{ tripId, conversionBatchId }] = entries;
-  if (entries.length > 1 && !conversionBatchId) return "Entries don't belong together";
-  if (new Set(entries.map((e) => e.id)).size !== entries.length) return "Malformed entry";
-  for (const e of entries) {
-    if (e.tripId !== tripId || e.conversionBatchId !== conversionBatchId) return "Entries don't belong together";
-    if (!Number.isInteger(e.id) || !Array.isArray(e.lines) || !Array.isArray(e.attachments)) {
-      return "Malformed entry";
-    }
-    if (e.lines.some((l) => !Number.isInteger(l.amount) || !getUserById(l.userId))) {
-      return "Malformed entry";
-    }
-    if (!validateZeroSum(e.lines)) return "Entry lines do not sum to zero";
-  }
+  const proof = entries[0]?.undo;
+  if (!proof || !Number.isSafeInteger(proof.expires) || typeof proof.signature !== "string" ||
+      !/^[a-f0-9]{64}$/.test(proof.signature)) return "Invalid undo request";
+  if (proof.expires < Date.now()) return "Undo has expired";
+  const first = { ...entries[0] };
+  delete first.undo;
+  const expected = signSnapshot([first, ...entries.slice(1)], proof.expires);
+  if (!timingSafeEqual(expected, Buffer.from(proof.signature, "hex"))) return "Invalid undo request";
   return null;
 }
 
@@ -108,6 +124,7 @@ export function checkRestorable(entries: DeletedEntry[]): string | null {
 export async function restoreEntries(entries: DeletedEntry[]): Promise<void> {
   const json = (value: unknown) => (value == null ? undefined : (value as Prisma.InputJsonValue));
   await prisma.$transaction(async (tx) => {
+    await lockOpenTrip(tx, entries[0].tripId);
     for (const e of entries) {
       await tx.transaction.create({
         data: {

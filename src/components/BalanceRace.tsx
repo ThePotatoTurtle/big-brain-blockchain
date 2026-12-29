@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { USERS } from "@/lib/users";
+import { USERS, getUserColor } from "@/lib/users";
 import { centsToDisplay } from "@/lib/utils";
 import type { BalanceHistoryPoint } from "@/lib/types";
 
@@ -38,7 +38,7 @@ export default function BalanceRace({ data, today }: { data: BalanceHistoryPoint
   useEffect(() => {
     if (!playing) return;
     const from = startFrom.current;
-    const duration = PLAY_MS * ((last - from) / Math.max(last - first, 1));
+    const duration = Math.max(1, PLAY_MS * ((last - from) / Math.max(last - first, 1)));
     let began: number | null = null;
     let frame = requestAnimationFrame(function step(now) {
       began ??= now;
@@ -50,7 +50,7 @@ export default function BalanceRace({ data, today }: { data: BalanceHistoryPoint
     return () => cancelAnimationFrame(frame);
   }, [playing, first, last]);
 
-  if (data.length < 2) return null;
+  if (!data.length || first >= last) return null;
 
   // The newest snapshot on or before the chosen day
   let index = 0;
@@ -72,7 +72,7 @@ export default function BalanceRace({ data, today }: { data: BalanceHistoryPoint
 
   return (
     <div className="bg-card rounded-xl p-4 md:p-6">
-      <div className="flex items-baseline justify-between mb-4">
+      <div className="flex flex-wrap items-baseline justify-between mb-4">
         <h2 className="text-sm font-semibold text-muted uppercase tracking-wider">Time machine</h2>
         <p className="font-mono text-lg font-semibold">{dayLabel(day)}</p>
       </div>
@@ -102,13 +102,13 @@ export default function BalanceRace({ data, today }: { data: BalanceHistoryPoint
               ))}
               {/* The label sits on the empty side of the zero line, clear of the bar */}
               <div
-                className={`absolute inset-y-0 flex items-center gap-2 px-2 text-sm ${
+                className={`absolute inset-y-0 flex items-center gap-2 px-2 text-sm max-[415px]:text-xs max-[415px]:gap-1 max-[415px]:px-1 ${
                   r.cents < 0 ? "left-1/2" : "right-1/2 flex-row-reverse"
                 }`}
               >
                 <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-foreground/20"
-                  style={{ backgroundColor: r.color }}
+                  className="max-[415px]:hidden w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-foreground/20"
+                  style={{ backgroundColor: getUserColor(r.id) }}
                 />
                 <span className="font-medium">{r.name}</span>
                 <span className="font-mono text-xs text-muted">

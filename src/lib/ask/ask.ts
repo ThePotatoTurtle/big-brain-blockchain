@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { CATEGORIES } from "@/lib/categories";
 import { USERS } from "@/lib/users";
 import { TRIPS } from "@/lib/trips";
 import { balancesOn, queryLedger, type AskEntry, type LedgerQuery } from "@/lib/ask/query";
@@ -15,12 +16,12 @@ const TOOLS: Anthropic.Tool[] = [
   {
     name: "query_ledger",
     description:
-      "Find entries and get their totals. Returns how many match, the total, what each person paid up front and what their own share came to, optional groups, and the first `limit` entries. The totals always cover every match, not only the entries listed, so use a small limit (0 to 5) unless you need to read the entries themselves.",
+      "Find entries, their totals and each person's amounts. Totals and groups cover spending across all matches, or transfers for type=settlement. With type=any, settlements are counted separately. The first limit entries include non-spending matches, ranked after purchases for largest. Use a small limit (0 to 5) unless you need to read the entries themselves.",
     strict: true,
     input_schema: {
       type: "object",
       additionalProperties: false,
-      required: ["ledger", "type", "text_any", "people_all", "payer", "date_from", "date_to", "group_by", "sort", "limit"],
+      required: ["ledger", "type", "category", "text_any", "people_all", "payer", "date_from", "date_to", "group_by", "sort", "limit"],
       properties: {
         ledger: {
           type: "string",
@@ -28,11 +29,18 @@ const TOOLS: Anthropic.Tool[] = [
           description: "main = everyday entries. A trip slug = only that trip. all = both.",
         },
         type: { type: "string", enum: ["expense", "settlement", "any"] },
+        category: {
+          anyOf: [
+            { type: "string", enum: [...new Set([...CATEGORIES, ...TRIPS.flatMap((trip) => trip.categories), "none"])] },
+            { type: "null" },
+          ],
+          description: "Exact expense label. Use none for unlabelled expenses, null for no category filter.",
+        },
         text_any: {
           type: "array",
           items: { type: "string" },
           description:
-            "Keep entries whose item, notes or category contains any of these, ignoring case. Item names are typed by hand, so give short stems and likely variants: ['sushi', 'matsuyama']. Empty = no text filter.",
+            "Substring search in item and notes only. Use [] for category totals. For specific purchases use short stems and likely variants such as ['sushi', 'matsuyama'].",
         },
         people_all: {
           type: "array",
@@ -80,10 +88,11 @@ function systemPrompt(today: string, asker: string | null): string {
 How the ledger works:
 - An expense has who paid up front and each person's share. "Spent" means someone's own share. "Paid" or "fronted" means what they paid up front. If a question could mean either, answer with their share and say so. For what one person spent, the figure is their own_share, never everyones_shares_together, which is the full bills including other people's parts.
 - A balance is what someone paid minus their shares. Positive: the group owes them. Negative: they owe the group. Debts are pooled, so nobody owes one particular person. If asked who owes whom, give the balances and explain that in a few words.
-- Buying foreign currency and cashback rebates aren't spending. They are kept out of totals and reported as left_out_of_totals; only bring that up if it is what was asked about.
-- A settlement is one person sending another money. It is not spending.
+- Buying foreign currency and paybacks between friends (shared cashback, lost bets) aren't spending. They are kept out of totals and reported as left_out_of_totals; only bring that up if it is what was asked about.
+- A settlement is one person sending another money. It is not spending. Use type=settlement for these questions. paid_up_front means sent and own_share in per_person means received.
 - Trips have their own ledgers: ${TRIPS.map((t) => `${t.slug} (${t.name}, ${t.startDate} to ${t.endDate})`).join("; ")}. When asked what someone or everyone spent over a period, look up the main ledger and any trip in that period separately, and give the everyday figure first and each trip's figure after it. For anything else use the main ledger unless a trip is mentioned, without pointing out that you did. Leave out testtrip, which was only a test, unless it is asked for by name.
-- Most entries have no category, so look for kinds of things (sushi, gas, groceries) by item text with several likely words. For "where do we..." or "what do we ... most" questions, don't filter by text at all, since a restaurant is usually entered as just its name: group everything by item and pick out the ones that fit. "Most" means on the most different days unless money is mentioned, in which case sort by largest.
+- Main expense categories are ${CATEGORIES.join(", ")}. Trip categories are ${TRIPS.map(t => t.slug + " (" + t.categories.join(", ") + ")").join(", ")}. For a category question use the exact category parameter with text_any=[] even if the category sounds like an item. For example, Gambling excludes video games with gambling in the title. Other is a real category. Use category="none" for unlabelled expenses. For specific items or services like sushi or gas, use text_any with likely words and category=null. For "where do we eat most", group Food & Restaurants by item, without guessing search words. "Most" means the most distinct days unless money is mentioned.
+- When estimated_splits is present, qualify personal historical amounts as estimates. Overall spending totals include reconstructed amounts when the recorded total was smaller than the net ledger lines.
 
 Today is ${today}.${asker ? ` The person asking is ${asker}: "I", "me" and "my" mean ${asker}, and you call them "you".` : ' You do not know who is asking. If the question depends on "I" or "me", ask them to pick their name under the box, and look nothing up.'}
 

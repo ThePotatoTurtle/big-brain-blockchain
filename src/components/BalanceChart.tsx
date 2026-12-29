@@ -11,7 +11,7 @@ import {
   ReferenceLine,
   ResponsiveContainer,
 } from "recharts";
-import { USERS } from "@/lib/users";
+import { USERS, getUserColor } from "@/lib/users";
 import type { BalanceHistoryPoint } from "@/lib/types";
 import ScaleToggle from "./ScaleToggle";
 import {
@@ -104,9 +104,6 @@ export default function BalanceChart({
     return (
       <div className="bg-card rounded-xl p-8 text-center">
         <p className="text-muted">No history data yet.</p>
-        <p className="text-xs text-muted mt-1">
-          Balances will appear here after transactions are added.
-        </p>
       </div>
     );
   }
@@ -158,13 +155,13 @@ export default function BalanceChart({
                 hidden ? "opacity-30" : "opacity-100"
               }`}
               style={{
-                backgroundColor: u.color + "20",
-                color: u.color,
+                backgroundColor: getUserColor(u.id) + "20",
+                color: getUserColor(u.id),
               }}
             >
               <div
                 className="w-2 h-2 rounded-full"
-                style={{ backgroundColor: u.color }}
+                style={{ backgroundColor: getUserColor(u.id) }}
               />
               {u.name}
             </button>
@@ -211,9 +208,9 @@ export default function BalanceChart({
               key={u.name}
               type="monotone"
               dataKey={u.name}
-              stroke={u.color}
+              stroke={getUserColor(u.id)}
               strokeWidth={1.5}
-              dot={false}
+              dot={chartData.length === 1 ? { r: 3 } : false}
               activeDot={{ r: 3.5 }}
               hide={hiddenUsers.has(u.name)}
               connectNulls

@@ -173,11 +173,7 @@ function TurnTab({ balances, onClose }: { balances: Balance[]; onClose: () => vo
   const use = () => {
     requestPrefill({
       type: "expense",
-      hint: spunId
-        ? `The wheel picked ${payer.name}.`
-        : isTie
-          ? `${payer.name} is paying this one.`
-          : `${payer.name} is up: furthest behind of everyone there.`,
+      hint: `${payer.name} pays${spunId ? " · Wheel pick" : ""}`,
       totalCents: billCents > 0 ? billCents : undefined,
       payers: [{ userId: payer.userId, amountCents: billCents }],
       people: order.map((b) => b.userId),
@@ -224,7 +220,7 @@ function TurnTab({ balances, onClose }: { balances: Balance[]; onClose: () => vo
 
       {!ready && (
         <p className="text-sm text-muted text-center py-6">
-          Pick at least two people to see whose turn it is.
+          Pick at least two people.
         </p>
       )}
 
@@ -242,19 +238,9 @@ function TurnTab({ balances, onClose }: { balances: Balance[]; onClose: () => vo
                       ? "It's a tie"
                       : `${tied.slice(0, -1).map((b) => b.name).join(", ")} and ${tied[tied.length - 1].name} are tied`}
             </p>
-            <p className="text-xs text-muted mt-0.5">
-              {spinning ? (
-                "Round and round it goes"
-              ) : (
-                <>
-                  {spunId
-                    ? "No take-backs. They're at "
-                    : isTie
-                      ? "Spin for it, or argue about it. Level at "
-                      : "Furthest behind of everyone here, at "}
-                  <span className={`font-mono ${amountClass(payer.balanceCents)}`}>{signed(payer.balanceCents)}</span>
-                </>
-              )}
+            <p className={`text-xs text-muted mt-0.5 ${spinning ? "invisible" : ""}`}>
+              {spunId ? "Balance" : isTie ? "Tied at" : "Lowest balance"}{" "}
+              <span className={`font-mono ${amountClass(payer.balanceCents)}`}>{signed(payer.balanceCents)}</span>
             </p>
           </div>
 
@@ -298,7 +284,7 @@ function TurnTab({ balances, onClose }: { balances: Balance[]; onClose: () => vo
           </div>
 
           <div className="border-t border-border pt-3">
-            <p className="text-xs text-muted mb-3">Or leave it to chance. The further behind, the bigger the slice.</p>
+            <p className="text-xs text-muted mb-3">More debt, bigger slice</p>
             <div className="flex items-center gap-4">
               <div className="relative w-32 h-32 shrink-0">
                 {/* Pointer */}
@@ -374,7 +360,7 @@ function SettleTab({ balances, onClose }: { balances: Balance[]; onClose: () => 
   const person = (id: number) => balances.find((b) => b.userId === id)!;
 
   if (plan.length === 0) {
-    return <p className="text-sm text-muted text-center py-6">Everyone is square. Nothing to pay.</p>;
+    return <p className="text-sm text-muted text-center py-6">All settled.</p>;
   }
 
   const copy = async () => {
@@ -393,8 +379,7 @@ function SettleTab({ balances, onClose }: { balances: Balance[]; onClose: () => 
   return (
     <div className="space-y-3">
       <p className="text-xs text-muted">
-        {plan.length} {plan.length === 1 ? "payment" : "payments"} would bring everyone to $0.00. Tap one to record it
-        once it&apos;s paid.
+        {plan.length} {plan.length === 1 ? "payment" : "payments"} · Tap to record after paying
       </p>
       <div className="space-y-2">
         {plan.map((t) => {

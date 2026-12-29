@@ -1,5 +1,5 @@
 import { USERS, getUserById } from "@/lib/users";
-import { placeKey } from "@/lib/review";
+import { placeKey } from "@/lib/category-stats";
 import { countsAsSpending } from "@/lib/categories";
 import type { Split } from "@/lib/entry-split";
 
@@ -20,6 +20,7 @@ export interface AskEntry {
   ledger: string;
   currency: string;
   totalMinor: number;
+  estimatedSplit?: boolean;
   payers: Split; // settlements: who sent the money
   shares: Split; // settlements: who received it
   lines: { userId: number; amount: number }[]; // effect on balances
@@ -30,6 +31,7 @@ export type GroupBy = "none" | "item" | "month" | "year" | "weekday" | "category
 export interface LedgerQuery {
   ledger: string; // "main", "all" or a trip slug
   type: "expense" | "settlement" | "any";
+  category: string | null; // exact label, "none" for unlabelled expenses
   text_any: string[];
   people_all: string[];
   payer: string | null;
@@ -62,7 +64,7 @@ class Totals {
     this.byCurrency.set(currency, (this.byCurrency.get(currency) ?? 0) + minor);
   }
   get size() {
-    return Math.max(0, ...[...this.byCurrency.values()].map(Math.abs));
+    return this.byCurrency.size ? Math.max(...this.byCurrency.values()) : 0;
   }
   toJSON() {
     return [...this.byCurrency].map(([currency, minor]) => asMoney(minor, currency));
@@ -72,10 +74,11 @@ class Totals {
 function matches(e: AskEntry, q: LedgerQuery): boolean {
   if (q.ledger !== "all" && e.ledger !== q.ledger) return false;
   if (q.type !== "any" && e.type !== q.type) return false;
+  if (q.category != null && (e.type !== "expense" || (e.category ?? "none") !== q.category)) return false;
   if (q.date_from && e.date < q.date_from) return false;
   if (q.date_to && e.date > q.date_to) return false;
   if (q.text_any.length > 0) {
-    const text = `${e.item}\n${e.notes ?? ""}\n${e.category ?? ""}`.toLowerCase();
+    const text = `${e.item}\n${e.notes ?? ""}`.toLowerCase();
     if (!q.text_any.some((t) => text.includes(t.toLowerCase()))) return false;
   }
   if (q.payer && !e.payers.some((p) => p.userId === idOf(q.payer!))) return false;
@@ -113,9 +116,14 @@ export function queryLedger(entries: AskEntry[], q: LedgerQuery) {
   const paid = new Map<number, Totals>();
   const share = new Map<number, Totals>();
   const counts = new Map<number, number>();
-  // Buying yen or handing back cashback isn't spending, here as everywhere else
+  // Buying yen or sharing out cashback isn't spending, here as everywhere else
   const notSpending = new Totals();
+  const excludedShares = new Map<number, Totals>();
   let notSpendingCount = 0;
+  const settlements = new Totals();
+  let settlementCount = 0;
+  const inTotals = (e: AskEntry) =>
+    e.type === "settlement" ? q.type === "settlement" : countsAsSpending(e.category);
   const asked = new Set<number | undefined>(q.people_all.map(idOf));
   const groups = new Map<
     string,
@@ -127,8 +135,14 @@ export function queryLedger(entries: AskEntry[], q: LedgerQuery) {
   };
 
   for (const e of found) {
-    if (e.type === "expense" && !countsAsSpending(e.category)) {
+    if (e.type === "settlement" && q.type === "any") {
+      settlements.add(e.totalMinor, e.currency);
+      settlementCount++;
+      continue;
+    }
+    if (!inTotals(e)) {
       notSpending.add(e.totalMinor, e.currency);
+      for (const s of e.shares) bump(excludedShares, s.userId, s.amountCents, e.currency);
       notSpendingCount++;
       continue;
     }
@@ -143,7 +157,7 @@ export function queryLedger(entries: AskEntry[], q: LedgerQuery) {
       const g = groups.get(key) ?? { count: 0, days: new Set(), total: new Totals(), shares: new Map(), last: e.date };
       g.count++;
       g.days.add(e.date);
-      for (const s of e.shares) if (asked.has(s.userId)) bump(g.shares, s.userId, s.amountCents, e.currency);
+      for (const s of e.shares) if (asked.has(s.userId) && e.type === "expense") bump(g.shares, s.userId, s.amountCents, e.currency);
       g.total.add(e.totalMinor, e.currency);
       if (e.date > g.last) g.last = e.date;
       groups.set(key, g);
@@ -157,10 +171,10 @@ export function queryLedger(entries: AskEntry[], q: LedgerQuery) {
       ? e.shares.reduce((sum, s) => sum + (asked.has(s.userId) ? s.amountCents : 0), 0)
       : e.totalMinor;
   const groupWeight = (g: { total: Totals; shares: Map<number, Totals> }) =>
-    asked.size > 0 ? [...g.shares.values()].reduce((sum, t) => sum + t.size, 0) : g.total.size;
+    g.shares.size > 0 ? [...g.shares.values()].reduce((sum, t) => sum + t.size, 0) : g.total.size;
   const sorted = [...found].sort((a, b) =>
     q.sort === "largest"
-      ? weight(b) - weight(a)
+      ? Number(inTotals(b)) - Number(inTotals(a)) || weight(b) - weight(a)
       : q.sort === "oldest"
         ? a.date.localeCompare(b.date) || a.id - b.id
         : b.date.localeCompare(a.date) || b.id - a.id
@@ -168,14 +182,22 @@ export function queryLedger(entries: AskEntry[], q: LedgerQuery) {
 
   return {
     matching_entries: found.length,
+    ...(found.some((e) => e.estimatedSplit)
+      ? { estimated_splits: "Some personal amounts were reconstructed from net ledger lines." } : {}),
     // First and spelled out: a plain "total" gets taken for one person's spending
-    ...(asked.size > 0
+    ...(asked.size > 0 && q.type !== "settlement"
       ? { own_share: Object.fromEntries(q.people_all.map((name) => [name, share.get(idOf(name)!)?.toJSON() ?? []])) }
       : {}),
     everyones_shares_together: total.toJSON(),
     ...(notSpendingCount > 0
-      ? { left_out_of_totals: { what: "currency exchange and rebates", entries: notSpendingCount, total: notSpending.toJSON() } }
+      ? { left_out_of_totals: {
+          what: q.category ?? "currency exchange and paybacks",
+          entries: notSpendingCount,
+          total: notSpending.toJSON(),
+          own_share: Object.fromEntries([...excludedShares].map(([id, t]) => [nameOf(id), t.toJSON()])),
+        } }
       : {}),
+    ...(settlementCount > 0 ? { settlements_only: { entries: settlementCount, total: settlements.toJSON() } } : {}),
     first_date: found.reduce<string | null>((d, e) => (!d || e.date < d ? e.date : d), null),
     last_date: found.reduce<string | null>((d, e) => (!d || e.date > d ? e.date : d), null),
     per_person: USERS.filter((u) => paid.has(u.id) || share.has(u.id)).map((u) => ({
@@ -214,6 +236,7 @@ export function queryLedger(entries: AskEntry[], q: LedgerQuery) {
       item: e.item,
       total: asMoney(e.totalMinor, e.currency),
       ledger: e.ledger,
+      ...(e.category ? { category: e.category } : {}),
       ...(e.type === "expense" && !countsAsSpending(e.category) ? { not_spending: e.category } : {}),
       [e.type === "settlement" ? "sent_by" : "paid_by"]: e.payers.map((p) => nameOf(p.userId)),
       [e.type === "settlement" ? "received_by" : "shares"]: e.shares.map(

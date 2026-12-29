@@ -1,6 +1,8 @@
 "use client";
 
+import { evaluateExpression, evenShares } from "@/lib/utils";
 import { useState } from "react";
+import { settlementMethod } from "@/lib/entry-prefill";
 import { USERS } from "@/lib/users";
 import { toMinorUnits, formatMoney, type TripConfig, type TripCurrency } from "@/lib/trips";
 import type { TransactionWithDetails } from "@/lib/types";
@@ -72,7 +74,7 @@ export default function TripEditModal({
   const toLine = isSettlement ? t.lines.find((l) => l.amount < 0) : null;
 
   const [date, setDate] = useState(t.date);
-  const [item, setItem] = useState(t.item);
+  const [item, setItem] = useState(isSettlement ? settlementMethod(t) : t.item);
   const [notes, setNotes] = useState(t.notes ?? "");
   const [payers, setPayers] = useState<PayerEntry[]>(initPayers);
   const [totalAmount, setTotalAmount] = useState(isSettlement ? "" : minorToInput(total));
@@ -90,7 +92,7 @@ export default function TripEditModal({
   const [category, setCategory] = useState(legacyCategory ? "" : t.category ?? "");
   const initMethodKnown = !t.paymentMethod || trip.paymentMethods.includes(t.paymentMethod);
   const [method, setMethod] = useState(
-    t.paymentMethod ? (initMethodKnown ? t.paymentMethod : "Others") : ""
+    t.paymentMethod ? (initMethodKnown ? t.paymentMethod : "Other") : ""
   );
   const [methodOther, setMethodOther] = useState(initMethodKnown ? "" : t.paymentMethod ?? "");
   const [submitting, setSubmitting] = useState(false);
@@ -100,7 +102,8 @@ export default function TripEditModal({
   const primaryPayerId = payers[0]?.userId ?? 0;
   const totalMinor = toMinor(totalAmount);
   const sharesSum = shares.filter((s) => s.included).reduce((sum, s) => sum + toMinor(s.amount), 0);
-  const sharesMatch = totalMinor !== 0 && sharesSum === totalMinor;
+  const sharesMatch = totalMinor !== 0 && sharesSum === totalMinor &&
+    shares.every((s) => !s.included || !s.amount.trim() || Number.isFinite(evaluateExpression(s.amount)));
   const isNegative = totalMinor < 0;
   const includedCount = shares.filter((s) => s.included).length;
   const payersSum = isMultiPayer
@@ -111,29 +114,13 @@ export default function TripEditModal({
   // Self entries allowed on trips — no hasOtherThanPayer requirement
   const canSubmit = isSettlement
     ? date && fromUserId > 0 && toUserId > 0 && toMinor(settlementAmount) > 0 && fromUserId !== toUserId
-    : item.trim() && date && payers.every((p) => p.userId > 0) && payersMatch &&
+    : item.trim() && date && payers.every((p) => p.userId > 0 && (!isMultiPayer || toMinor(p.amount) !== 0)) && payersMatch &&
       totalMinor !== 0 && includedCount > 0 && sharesMatch && category !== "";
 
   const handleSplitEvenly = () => {
     if (totalMinor === 0 || includedCount === 0) return;
     const included = shares.filter((s) => s.included);
-    // Split the magnitude so index 0 always carries the extra cent, then
-    // re-apply the sign. The swap below hands that extra to the payer — for a
-    // negative entry that's the person rebating.
-    const sign = totalMinor < 0 ? -1 : 1;
-    const mag = Math.abs(totalMinor);
-    const base = Math.floor(mag / included.length);
-    const remainder = mag - base * included.length;
-    const amounts = included.map((_, i) => (base + (i < remainder ? 1 : 0)) * sign);
-    const payerIdx = included.findIndex((s) => s.userId === primaryPayerId);
-    if (payerIdx > 0) {
-      [amounts[0], amounts[payerIdx]] = [amounts[payerIdx], amounts[0]];
-    }
-    // Pair each amount with its owner BEFORE updating state. Advancing a
-    // counter inside the updater makes it impure, and React invokes updaters
-    // twice under StrictMode — the second pass ran off the end of the array
-    // and wrote "NaN" into every share.
-    const byUser = new Map(included.map((s, i) => [s.userId, amounts[i]]));
+    const byUser = evenShares(totalMinor, included.map((s) => s.userId), primaryPayerId);
     setShares((prev) =>
       prev.map((s) => {
         const minor = s.included ? byUser.get(s.userId) : undefined;
@@ -148,9 +135,12 @@ export default function TripEditModal({
     setError("");
     try {
       const tripFields = {
+        editVersion: t.editVersion,
         currency: currency.code,
-        category: category || undefined,
-        paymentMethod: (method === "Others" ? methodOther.trim() : method) || undefined,
+        ...(!isSettlement && {
+          category,
+          paymentMethod: (method === "Other" ? methodOther.trim() : method) || null,
+        }),
       };
       let body: Record<string, unknown>;
       if (isSettlement) {
@@ -264,7 +254,7 @@ export default function TripEditModal({
                 <option value="" disabled>Select...</option>
                 {trip.paymentMethods.map((m) => <option key={m} value={m}>{m}</option>)}
               </select>
-              {method === "Others" && (
+              {method === "Other" && (
                 <input
                   type="text"
                   value={methodOther}
@@ -365,7 +355,7 @@ export default function TripEditModal({
                             const updated = payers.map((pp) => pp.id === p.id ? { ...pp, amount: e.target.value } : pp);
                             setPayers(updated);
                             const sum = updated.reduce((s, pp) => s + toMinor(pp.amount), 0);
-                            setTotalAmount(sum > 0 ? minorToInput(sum) : "");
+                            setTotalAmount(sum !== 0 ? minorToInput(sum) : "");
                           }}
                           className="w-full bg-background border border-border rounded-lg pl-5 pr-2 py-2 text-sm focus:outline-none focus:border-accent"
                         />
@@ -491,7 +481,11 @@ export default function TripEditModal({
                 <label className="block text-xs text-muted mb-1">From</label>
                 <select
                   value={fromUserId}
-                  onChange={(e) => setFromUserId(Number(e.target.value))}
+                  onChange={(e) => {
+                    const id = Number(e.target.value);
+                    setFromUserId(id);
+                    if (id === toUserId) setToUserId(0);
+                  }}
                   className={`${inputCls} ${fromUserId === 0 ? "text-muted" : ""}`}
                 >
                   <option value={0} disabled>Select...</option>

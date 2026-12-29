@@ -1,3 +1,5 @@
+import { evaluateExpression } from "../utils";
+
 /**
  * Trip configuration types.
  *
@@ -35,16 +37,16 @@ export interface TripConfig {
   currencies: TripCurrency[];
   /** Category is required on every entry; include "Others" as catch-all. */
   categories: string[];
-  /** Payment method is optional; "Others" lets the user fill in text. */
+  /** Payment method is optional; "Other" lets the user fill in text. */
   paymentMethods: string[];
 }
 
 /** Convert a user-typed amount string to integer minor units (cents/yen). */
 export function toMinorUnits(input: string | number, decimals: number): number {
   const num =
-    typeof input === "string" ? parseAmountExpression(input) : input;
-  if (isNaN(num)) return 0;
-  return Math.round(num * Math.pow(10, decimals));
+    typeof input === "string" ? evaluateExpression(input) : input;
+  const minor = Math.round(num * Math.pow(10, decimals));
+  return Number.isSafeInteger(minor) ? minor : 0;
 }
 
 /** Format integer minor units for display: 1250/CAD -> "$12.50", 1250/JPY -> "¥1,250". */
@@ -61,19 +63,4 @@ export function formatMoney(minor: number, currency: TripCurrency): string {
 /** Minor units -> plain input value string ("12.50", "1250"). */
 export function minorToInputValue(minor: number, decimals: number): string {
   return (Math.abs(minor) / Math.pow(10, decimals)).toFixed(decimals);
-}
-
-/** Simple +/- expression support, mirroring evaluateExpression in utils.ts. */
-function parseAmountExpression(expr: string): number {
-  const trimmed = expr.trim();
-  if (!trimmed) return NaN;
-  const tokens = trimmed.match(/[+-]?[^+-]+/g);
-  if (!tokens) return NaN;
-  let sum = 0;
-  for (const token of tokens) {
-    const val = parseFloat(token.trim());
-    if (isNaN(val)) return NaN;
-    sum += val;
-  }
-  return sum;
 }

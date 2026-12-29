@@ -2,11 +2,11 @@
   "crons": [
     {
       "path": "/api/cron/monthly-digest",
-      "schedule": "0 15 1 * *"
+      "schedule": "0 15 1 2-12 *"
     },
     {
       "path": "/api/cron/yearly-review",
-      "schedule": "0 16 1 1 *"
+      "schedule": "5 7 1 1 *"
     }
   ]
 }

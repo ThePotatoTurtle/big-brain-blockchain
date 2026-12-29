@@ -1,4 +1,4 @@
-import { prisma } from "@/lib/db";
+import type { Prisma } from "@/generated/prisma/client";
 import { getUserById } from "@/lib/users";
 import { getTripBySlug, formatMoney } from "@/lib/trips";
 import { centsToDisplay } from "@/lib/utils";
@@ -38,6 +38,7 @@ function joinNames(userIds: number[]): string {
  * When several match, the one dated closest (then added most recently) wins.
  */
 export async function findPossibleDuplicate(
+  tx: Prisma.TransactionClient,
   body: CreateTransactionRequest
 ): Promise<PossibleDuplicate | null> {
   const amount = body.type === "expense" ? body.totalAmountCents : body.amountCents;
@@ -47,7 +48,12 @@ export async function findPossibleDuplicate(
   const tripId = body.tripId ?? null;
   const currency = body.currency ?? "CAD";
 
-  const candidates = await prisma.transaction.findMany({
+  // Serialize competing checks through the insert. Matching candidates
+  // always share the amount. Trip inserts already hold their trip lock.
+  if (!tripId) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(1, ${amount}::int)`;
+  }
+  const candidates = await tx.transaction.findMany({
     where: {
       type: body.type,
       tripId,
@@ -72,7 +78,7 @@ export async function findPossibleDuplicate(
   if (usable.length === 0) return null;
 
   // Fetched separately (Prisma 7 + Neon: no nested includes, sequential queries)
-  const lines = await prisma.transactionLine.findMany({
+  const lines = await tx.transactionLine.findMany({
     where: { transactionId: { in: usable.map((c) => c.id) } },
     select: { transactionId: true, userId: true, amount: true },
   });
@@ -92,7 +98,7 @@ export async function findPossibleDuplicate(
     (a, b) =>
       Math.abs(a.date.getTime() - date.getTime()) -
         Math.abs(b.date.getTime() - date.getTime()) ||
-      b.createdAt.getTime() - a.createdAt.getTime()
+      b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id
   );
   const match = matches[0];
 
@@ -102,7 +108,7 @@ export async function findPossibleDuplicate(
     Array.isArray(stored) && stored.length > 0
       ? stored.map((p) => p.userId)
       : linesFor(match.id)
-          .filter((l) => l.amount > 0)
+          .filter((l) => amount < 0 ? l.amount < 0 : l.amount > 0)
           .map((l) => l.userId);
 
   const tripCurrency = tripId

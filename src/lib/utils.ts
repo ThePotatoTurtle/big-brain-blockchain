@@ -6,16 +6,17 @@
 export function evaluateExpression(expr: string): number {
   const trimmed = expr.trim();
   if (!trimmed) return NaN;
-  // Split into tokens: numbers and +/- operators
-  const tokens = trimmed.match(/[+-]?[^+-]+/g);
-  if (!tokens) return NaN;
+  // Validate whole terms before conversion. parseFloat silently truncates
+  // pasted text and amounts typed on a decimal-comma keypad.
+  const tokens = trimmed.replace(/[+-]$/, "").split(/(?=[+-])/);
   let sum = 0;
   for (const token of tokens) {
-    const val = parseFloat(token.trim());
-    if (isNaN(val)) return NaN;
-    sum += val;
+    const body = token.replace(/^[+-]/, "").trim();
+    if (!/^(?:\d+(?:\.\d*)?|\.\d+|\d*,\d{1,2}|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/.test(body)) return NaN;
+    const value = Number(/,\d{1,2}$/.test(body) ? body.replace(",", ".") : body.replaceAll(",", ""));
+    sum += token.startsWith("-") ? -value : value;
   }
-  return sum;
+  return Number.isFinite(sum) ? sum : NaN;
 }
 
 /**
@@ -24,8 +25,8 @@ export function evaluateExpression(expr: string): number {
  */
 export function dollarsToCents(dollars: string | number): number {
   const num = typeof dollars === "string" ? evaluateExpression(dollars) : dollars;
-  if (isNaN(num)) return 0;
-  return Math.round(num * 100);
+  const cents = Math.round(num * 100);
+  return Number.isSafeInteger(cents) ? cents : 0;
 }
 
 /**
@@ -57,11 +58,21 @@ export function centsToInputValue(cents: number): string {
  */
 export function splitEvenly(totalCents: number, count: number): number[] {
   if (count <= 0) return [];
-  const base = Math.floor(totalCents / count);
-  const remainder = totalCents % count;
+  const base = Math.trunc(totalCents / count);
+  const remainder = Math.abs(totalCents % count);
   return Array.from({ length: count }, (_, i) =>
-    base + (i < remainder ? 1 : 0)
+    base + (i < remainder ? Math.sign(totalCents) : 0)
   );
+}
+
+/** Keep previews, prefilled splits and edits identical even when the people
+ * arrive in balance order or spoken order. Give the first extra unit to the payer. */
+export function evenShares(total: number, people: number[], payerId?: number) {
+  const ids = [...people].sort((a, b) => a - b);
+  const payer = payerId === undefined ? -1 : ids.indexOf(payerId);
+  if (payer > 0) [ids[0], ids[payer]] = [ids[payer], ids[0]];
+  const amounts = splitEvenly(total, ids.length);
+  return new Map(ids.map((id, i) => [id, amounts[i]]));
 }
 
 /**
@@ -79,14 +90,27 @@ export function formatDate(dateStr: string): string {
 /** Where the group lives. "Today" on the server means today here. */
 export const GROUP_TIME_ZONE = "America/Vancouver";
 
+// Older ICU builds still turn Vancouver's clocks back in November 2026.
+// B.C. stays on UTC-7 after the March 2026 change. Use IANA's historical
+// rules for earlier dates and its current rules whenever ICU knows them.
+const legacyPacific = new Intl.DateTimeFormat("en-US", {
+  timeZone: GROUP_TIME_ZONE, hour: "2-digit", hourCycle: "h23",
+}).format(Date.UTC(2027, 0, 1, 7)) !== "00";
+
+export function groupTimeZone(now: Date): string {
+  return legacyPacific && now.getTime() >= Date.UTC(2026, 10, 1, 9)
+    ? "Etc/GMT+7" : GROUP_TIME_ZONE;
+}
+
 /**
  * Today's date as YYYY-MM-DD. In the browser that is the device's own calendar
  * day; on the server it is the group's. Never the UTC day, which is already
  * tomorrow in Vancouver from late afternoon on.
  */
 export function todayString(now = new Date()): string {
+  const zone = typeof window === "undefined" ? GROUP_TIME_ZONE : Intl.DateTimeFormat().resolvedOptions().timeZone;
   const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: typeof window === "undefined" ? GROUP_TIME_ZONE : undefined,
+    timeZone: zone === GROUP_TIME_ZONE ? groupTimeZone(now) : zone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

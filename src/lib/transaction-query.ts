@@ -1,9 +1,28 @@
 import { prisma } from "@/lib/db";
+import { MAIN_EXPENSE } from "@/lib/main-expense";
+import { currentTransfers } from "@/lib/trip-categories";
 import { getUserById } from "@/lib/users";
-import type { TransactionWithDetails, TransactionLineDetail } from "@/lib/types";
+import type { TransactionWithDetails, TransactionLineDetail, TripTransferSummary } from "@/lib/types";
 import type { TransactionFilters } from "@/lib/transaction-filters";
 
 type Split = { userId: number; amountCents: number }[];
+
+const UNCATEGORISED_EXPENSE = {
+  category: null,
+  ...MAIN_EXPENSE,
+};
+
+/** Main-ledger expenses that still need a category. */
+export function countUncategorised(): Promise<number> {
+  return prisma.transaction.count({ where: UNCATEGORISED_EXPENSE });
+}
+
+// A full edit always replaces the lines. A category update keeps them, so
+// a background label doesn't invalidate an open amount editor. Self-only
+// trip expenses have no lines and use the transaction timestamp instead.
+export function editVersion(updatedAt: Date, lines: { id: number }[]) {
+  return lines.length ? String(Math.max(...lines.map(l => l.id))) : updatedAt.toISOString();
+}
 
 /**
  * Fetch one page of transactions, newest first, in the shape the client renders.
@@ -31,6 +50,15 @@ export async function getTransactionsPage({
     ...(filters.id ? { id: filters.id } : {}),
     ...(filters.type ? { type: filters.type } : {}),
     ...(filters.userId ? { lines: { some: { userId: filters.userId } } } : {}),
+    // Under AND, so it adds to the type filter instead of replacing it
+    ...(filters.category
+      ? {
+          AND:
+            filters.category === "none"
+              ? UNCATEGORISED_EXPENSE
+              : { ...MAIN_EXPENSE, category: filters.category },
+        }
+      : {}),
     ...(filters.from || filters.to
       ? {
           date: {
@@ -48,25 +76,31 @@ export async function getTransactionsPage({
         }
       : {}),
   };
-  const baseTransactions = await prisma.transaction.findMany({
-    where,
-    include: { createdBy: true },
-    orderBy: [{ date: "desc" }, { createdAt: "desc" }],
-    skip,
-    take,
-  });
-  const total = await prisma.transaction.count({ where });
+  // The edit version must describe the same snapshot as the displayed
+  // amounts, even if a concurrent edit replaces every line between queries.
+  const { baseTransactions, total, lines, attachments } = await prisma.$transaction(async tx => {
+    const baseTransactions = await tx.transaction.findMany({
+      where,
+      include: { createdBy: true },
+      orderBy: [{ date: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+      skip,
+      take,
+    });
+    const total = await tx.transaction.count({ where });
+    const txIds = baseTransactions.map((t) => t.id);
+    const lines = await tx.transactionLine.findMany({
+      where: { transactionId: { in: txIds } },
+      include: { user: true },
+    });
+    const attachments = await tx.attachment.findMany({
+      where: { transactionId: { in: txIds } },
+    });
+    return { baseTransactions, total, lines, attachments };
+  }, { isolationLevel: "RepeatableRead", maxWait: 15000, timeout: 30000 });
 
   if (baseTransactions.length === 0) return { transactions: [], total };
 
-  const txIds = baseTransactions.map((t) => t.id);
-  const lines = await prisma.transactionLine.findMany({
-    where: { transactionId: { in: txIds } },
-    include: { user: true },
-  });
-  const attachments = await prisma.attachment.findMany({
-    where: { transactionId: { in: txIds } },
-  });
+  const transfers = await currentTransfers(baseTransactions);
 
   const linesMap = new Map<number, typeof lines>();
   for (const l of lines) {
@@ -104,6 +138,7 @@ export async function getTransactionsPage({
       fileName: a.fileName,
     })),
     createdAt: t.createdAt.toISOString(),
+    editVersion: editVersion(t.updatedAt, linesMap.get(t.id) ?? []),
     tripId: t.tripId,
     currency: t.currency,
     paymentMethod: t.paymentMethod,
@@ -111,7 +146,9 @@ export async function getTransactionsPage({
     shares: (t.sharesJson as Split | null) ?? null,
     payers: (t.payersJson as Split | null) ?? null,
     conversionBatchId: t.conversionBatchId,
-    transfer: (t.transferJson as TransactionWithDetails["transfer"]) ?? null,
+    transfer: t.transferJson
+      ? transfers.get((t.transferJson as unknown as TripTransferSummary).tripSlug)
+      : null,
   }));
 
   return { transactions, total };

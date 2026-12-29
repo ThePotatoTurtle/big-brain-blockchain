@@ -1,3 +1,26 @@
+import { computeExpenseLines } from "./transactions";
+import { dollarsToCents } from "./utils";
+import type { TransactionWithDetails } from "./types";
+
+/** A bill between two payers can still move money, e.g. paid 70/30 but split 50/50. */
+export function changesBalances(
+  payers: { userId: number; amount: string }[],
+  shares: { userId: number; included: boolean; amount: string }[],
+  total: number
+) {
+  return computeExpenseLines(
+    payers.map((p) => ({ userId: p.userId, amountCents: payers.length > 1 ? dollarsToCents(p.amount) : total })),
+    shares.filter((s) => s.included).map((s) => ({ userId: s.userId, amountCents: dollarsToCents(s.amount) }))
+  ).length > 0;
+}
+
+/** A generated title must be regenerated if either person changes. */
+export function settlementMethod(t: Pick<TransactionWithDetails, "lines" | "item">): string {
+  const from = t.lines.find((line) => line.amount > 0);
+  const to = t.lines.find((line) => line.amount < 0);
+  return from && to && t.item === from.userName + " paid " + to.userName ? "Settlement" : t.item;
+}
+
 /**
  * Hand a half-filled entry to the New Entry form from anywhere on the site
  * (the "who's paying" panel, "Add again" on a past entry). It waits in

@@ -20,6 +20,16 @@ export function getUserByName(name: string): UserEntry | undefined {
   return USERS.find((u) => u.name === name);
 }
 
+/** People pick their own colours, and some (black, dark green) vanish on a dark card. */
 export function getUserColor(id: number): string {
-  return getUserById(id)?.color ?? "#6B7280";
+  const hex = getUserById(id)?.color ?? "#94A3B8";
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  if (luminance >= 0.38) return hex;
+  const lift = luminance < 0.05 ? 0.8 : 0.35;
+  const mix = (v: number) =>
+    Math.round(v + (255 - v) * lift)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${mix(r)}${mix(g)}${mix(b)}`;
 }

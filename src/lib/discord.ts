@@ -1,8 +1,10 @@
+import { todayString } from "@/lib/utils";
 import { getUserById } from "@/lib/users";
-import { isReceiptNotes, parseReceiptNotes } from "@/lib/receipt";
+import { isReceiptNotes, parseReceiptNotes, receiptUserNotes } from "@/lib/receipt";
 import { generateBalanceGraphPng, LARGE_TX_THRESHOLD_CENTS } from "@/lib/balance-graph";
 import type { ReviewStats } from "@/lib/review";
 import { renderReviewPngs, type ReviewImageOptions } from "@/lib/review-image";
+import { deliverReviewPages } from "@/lib/review-delivery";
 
 const GRAPH_FILENAME = "balance.png";
 /** Delay before the graph message so it reliably lands after the main one. */
@@ -74,6 +76,7 @@ interface ConversionNotification extends TripContext {
 
 /** How an expense looked before an edit, for the "Changed" lines. */
 export interface PreviousExpense {
+  currency?: string;
   item: string;
   date: string;
   totalAmountCents: number | null;
@@ -84,6 +87,7 @@ export interface PreviousExpense {
 
 /** How a settlement looked before an edit. */
 export interface PreviousSettlement {
+  currency?: string;
   date: string;
   amountCents: number;
   fromUserId: number;
@@ -163,10 +167,11 @@ function isSelfExpense(
 function money(n: number, currency?: string): string {
   const abs = Math.abs(n);
   if (currency === "JPY") return `¥${abs.toLocaleString("en-US")}`;
-  return `$${(abs / 100).toLocaleString("en-US", {
+  const dollars = (abs / 100).toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  })}`;
+  });
+  return currency && currency !== "CAD" ? `${dollars} ${currency}` : `$${dollars}`;
 }
 
 /** Like money(), but keeps a leading "-" for negative values (rebate/refund entries). */
@@ -221,7 +226,7 @@ function joinAnd(parts: string[]): string {
 function prettyDate(iso: string): string {
   const d = new Date(`${iso}T00:00:00Z`);
   if (Number.isNaN(d.getTime())) return iso;
-  const thisYear = d.getUTCFullYear() === new Date().getUTCFullYear();
+  const thisYear = iso.slice(0, 4) === todayString().slice(0, 4);
   return d.toLocaleDateString("en-US", {
     weekday: "short",
     month: "short",
@@ -268,13 +273,14 @@ function receiptParts(
   const parsed = notes && isReceiptNotes(notes) ? parseReceiptNotes(notes, decimals) : null;
   if (!notes || !parsed) return { items: [], footer: [], note: notes };
 
-  const minor = (price: string) => Math.round(parseFloat(price) * Math.pow(10, decimals));
+  const minor = (price: string) => Math.round(Number(price) * Math.pow(10, decimals));
   const line = (it: (typeof parsed)[number]) => {
-    const qty = it.quantity > 1 ? ` ×${it.quantity}` : "";
+    const qty = it.quantity !== 1 ? ` ×${it.quantity}` : "";
     // Only name people when the item wasn't shared by everyone in the split
     const everyone = shareIds.every((id) => it.assignedUserIds.includes(id));
-    const who = everyone ? "" : ` · ${it.assignedUserIds.map(nameOf).join(", ")}`;
-    return `${escFit(it.description, 60)}${qty} · ${money(minor(it.totalPrice), currency)}${who}`;
+    const who = !it.assignedUserIds.length ? " · Unassigned" : everyone ? "" : ` · ${it.assignedUserIds.map(nameOf).join(", ")}`;
+    const price = it.totalPrice ? moneySigned(minor(it.totalPrice), currency) : "—";
+    return `${escFit(it.description || "Item", 60)}${qty} · ${price}${who}`;
   };
 
   const shown = parsed.length > MAX_ITEM_LINES ? parsed.slice(0, MAX_ITEM_LINES - 1) : parsed;
@@ -282,7 +288,7 @@ function receiptParts(
   const lines = shown.map(line);
   if (hidden.length > 0) {
     const rest = hidden.reduce((sum, it) => sum + minor(it.totalPrice), 0);
-    lines.push(`+${hidden.length} more · ${money(rest, currency)}`);
+    lines.push(`+${hidden.length} more · ${moneySigned(rest, currency)}`);
   }
 
   const footer: string[] = [];
@@ -300,7 +306,7 @@ function receiptParts(
       },
     ],
     footer,
-    note: notes.split("Receipt items:")[0].trim() || null,
+    note: receiptUserNotes(notes) || null,
   };
 }
 
@@ -429,14 +435,15 @@ function expenseChanges(
 ): string[] {
   const out: string[] = [];
   const cur = data.currency;
+  const oldCurrency = prev.currency ?? cur;
   if (prev.item !== data.item) {
     out.push(`Name: ${escFit(prev.item, 80)} → ${escFit(data.item, 80)}`);
   }
   const totalChanged =
-    prev.totalAmountCents != null && prev.totalAmountCents !== data.totalAmountCents;
+    prev.totalAmountCents != null && (prev.totalAmountCents !== data.totalAmountCents || oldCurrency !== cur);
   if (totalChanged) {
     out.push(
-      `Total: ${moneySigned(prev.totalAmountCents!, cur)} → ${moneySigned(data.totalAmountCents, cur)}`
+      `Total: ${moneySigned(prev.totalAmountCents!, oldCurrency)} → ${moneySigned(data.totalAmountCents, cur)}`
     );
   }
   if (prev.date !== data.date) {
@@ -491,9 +498,10 @@ function settlementChanges(
       `Who: ${nameOf(prev.fromUserId)} → ${nameOf(prev.toUserId)} became ${nameOf(data.fromUserId)} → ${nameOf(data.toUserId)}`
     );
   }
-  if (prev.amountCents !== data.amountCents) {
+  const oldCurrency = prev.currency ?? data.currency;
+  if (prev.amountCents !== data.amountCents || oldCurrency !== data.currency) {
     out.push(
-      `Amount: ${money(prev.amountCents, data.currency)} → ${money(data.amountCents, data.currency)}`
+      `Amount: ${money(prev.amountCents, oldCurrency)} → ${money(data.amountCents, data.currency)}`
     );
   }
   if (prev.date !== data.date) {
@@ -530,20 +538,20 @@ function buildTransferEmbed(data: TransferNotification): DiscordEmbed {
   for (const cur of Object.keys(data.currencyTotals)) {
     fields.push({
       name: `Total spend — ${cur}`,
-      value: money(data.currencyTotals[cur], cur),
+      value: moneySigned(data.currencyTotals[cur], cur),
       inline: false,
     });
     const cats = data.categoryTotals[cur] ?? {};
     const catStr = Object.entries(cats)
       .sort((a, b) => b[1] - a[1])
-      .map(([cat, v]) => `• ${cat}: ${money(v, cur)}`)
+      .map(([cat, v]) => `• ${cat}: ${moneySigned(v, cur)}`)
       .join("\n");
     if (catStr) fields.push({ name: `By category — ${cur}`, value: truncate(catStr, 1024), inline: true });
 
     const people = data.perPerson[cur] ?? {};
     const personStr = Object.entries(people)
       .sort((a, b) => b[1] - a[1])
-      .map(([uid, v]) => `• ${nameOf(Number(uid))}: ${money(v, cur)}`)
+      .map(([uid, v]) => `• ${nameOf(Number(uid))}: ${moneySigned(v, cur)}`)
       .join("\n");
     if (personStr) fields.push({ name: `By person — ${cur}`, value: truncate(personStr, 1024), inline: true });
   }
@@ -723,7 +731,7 @@ async function postGraphMessage(
     username: "Big Brain Blockchain",
     embeds: [
       {
-        title,
+        title: escFit(title, 256),
         color,
         fields: [],
         timestamp: new Date().toISOString(),
@@ -752,39 +760,31 @@ async function postGraphMessage(
  * long, so it goes out as several same-size images, one per message: Discord
  * shrinks a tall image, but shows equal landscape ones at one width.
  */
-const REVIEW_CARD_STYLE: Record<ReviewStats["period"]["kind"], ReviewImageOptions> = {
+export const REVIEW_CARD_STYLE: Record<ReviewStats["period"]["kind"], ReviewImageOptions> = {
   month: { theme: "blue", layout: "dashboard", chart: false },
   year: { theme: "blue", layout: "pages", chart: true },
 };
 
 /** Post a month-in-review or year-in-review card as one or more images. */
-export async function sendReviewCard(stats: ReviewStats): Promise<void> {
+export async function sendReviewCard(stats: ReviewStats, startPage = 1) {
   const url = process.env.DISCORD_WEBHOOK_URL;
   if (!url) {
-    console.warn("DISCORD_WEBHOOK_URL not set, skipping review card");
-    return;
+    return { posted: false, error: "Review webhook is not configured", pages: [] };
   }
 
+  const webhook = new URL(url);
+  webhook.searchParams.set("wait", "true");
   const pngs = renderReviewPngs(stats, REVIEW_CARD_STYLE[stats.period.kind]);
-  for (let i = 0; i < pngs.length; i++) {
-    // Discord orders by receipt time; a brief gap keeps the images in order
-    if (i > 0) await new Promise((r) => setTimeout(r, GRAPH_FOLLOWUP_DELAY_MS));
+  return deliverReviewPages(pngs.length, startPage, async (page) => {
     const payloadJson = JSON.stringify({
       username: "Big Brain Blockchain",
-      ...(i === 0 ? { content: `**${stats.period.label} in review**` } : {}),
+      ...(page === 1 ? { content: `**${stats.period.label} in review**` } : {}),
     });
-    await postWebhook(url, () => {
-      // Fresh body per attempt so retries can't reuse a consumed stream
-      const form = new FormData();
-      form.append("payload_json", payloadJson);
-      form.append(
-        "files[0]",
-        new Blob([new Uint8Array(pngs[i])], { type: "image/png" }),
-        `review-${i + 1}.png`
-      );
-      return { method: "POST", body: form };
-    });
-  }
+    const form = new FormData();
+    form.append("payload_json", payloadJson);
+    form.append("files[0]", new Blob([new Uint8Array(pngs[page - 1])], { type: "image/png" }), `review-${page}.png`);
+    return fetch(webhook, { method: "POST", body: form, signal: AbortSignal.timeout(6000) });
+  });
 }
 
 /** POST to the webhook, retrying up to 3 times (transient TLS errors are common). */
@@ -794,14 +794,14 @@ async function postWebhook(
 ): Promise<void> {
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const res = await fetch(url, buildRequest());
+      const res = await fetch(url, { ...buildRequest(), signal: AbortSignal.timeout(6000) });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         console.error(`Discord webhook failed (${res.status}):`, text);
       }
       return; // success or non-retryable error
     } catch (err) {
-      if (attempt < 3) {
+      if (attempt < 3 && !(err instanceof Error && err.name === "TimeoutError")) {
         await new Promise((r) => setTimeout(r, 1000 * attempt));
         continue;
       }

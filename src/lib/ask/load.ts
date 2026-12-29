@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/db";
-import { resolveSplit, type Split } from "@/lib/entry-split";
+import { reportedExpense } from "@/lib/entry-split";
 import type { AskEntry } from "@/lib/ask/query";
 
 /** The whole ledger in the shape "Ask the ledger" searches. Read only. */
@@ -26,18 +26,15 @@ export async function loadAskEntries(): Promise<{
     // Currency conversions are bookkeeping
     if (t.conversionBatchId) continue;
 
-    const { payers, shares } =
+    const { payers, shares, total, estimated } =
       t.type === "settlement"
         ? {
+            total: t.totalAmountCents ?? 0,
+            estimated: false,
             payers: t.lines.filter((l) => l.amount > 0).map((l) => ({ userId: l.userId, amountCents: l.amount })),
             shares: t.lines.filter((l) => l.amount < 0).map((l) => ({ userId: l.userId, amountCents: -l.amount })),
           }
-        : resolveSplit({
-            totalAmountCents: t.totalAmountCents,
-            payers: t.payersJson as Split | null,
-            shares: t.sharesJson as Split | null,
-            lines: t.lines,
-          });
+        : reportedExpense(t);
     entries.push({
       id: t.id,
       date,
@@ -47,7 +44,8 @@ export async function loadAskEntries(): Promise<{
       category: t.category,
       ledger: t.tripId ?? "main",
       currency: t.currency,
-      totalMinor: t.totalAmountCents ?? 0,
+      totalMinor: total,
+      estimatedSplit: estimated,
       payers,
       shares,
       lines: t.lines,

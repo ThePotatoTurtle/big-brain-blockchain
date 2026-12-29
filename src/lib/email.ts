@@ -14,6 +14,10 @@ interface NotificationParams {
   currentBalanceCents: number;
 }
 
+function escapeHtml(text: string) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
 function buildEmailHtml(params: NotificationParams): string {
   const amountOwed = centsToDisplay(params.amountOwedCents);
   const balance = centsToDisplay(params.currentBalanceCents);
@@ -23,8 +27,8 @@ function buildEmailHtml(params: NotificationParams): string {
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 480px; margin: 0 auto; padding: 20px;">
       <h2 style="color: #1E293B; margin-bottom: 16px;">New Expense Added</h2>
       <div style="background: #F8FAFC; border-radius: 8px; padding: 16px; margin-bottom: 16px;">
-        <p style="margin: 0 0 8px;"><strong>${params.createdByName}</strong> added an expense:</p>
-        <p style="margin: 0 0 8px; font-size: 18px; font-weight: 600;">${params.item}</p>
+        <p style="margin: 0 0 8px;"><strong>${escapeHtml(params.createdByName)}</strong> added an expense:</p>
+        <p style="margin: 0 0 8px; font-size: 18px; font-weight: 600;">${escapeHtml(params.item)}</p>
         <p style="margin: 0; color: #EF4444; font-size: 16px;">You owe: ${amountOwed}</p>
       </div>
       <p style="color: #64748B; font-size: 14px;">
@@ -56,7 +60,7 @@ export async function sendExpenseNotifications(
       resend.emails.send({
         from: "Big Brain Blockchain <notifications@pooltracker.app>",
         to: user.email!,
-        subject: `[BBB] ${createdByName} added: ${item}`,
+        subject: `[BBB] ${createdByName} added: ${item.replace(/[\r\n]+/g, " ")}`,
         html: buildEmailHtml({
           recipientEmail: user.email!,
           recipientName: user.name,
@@ -69,7 +73,7 @@ export async function sendExpenseNotifications(
     );
 
   const results = await Promise.allSettled(emailPromises);
-  const failed = results.filter((r) => r.status === "rejected");
+  const failed = results.filter((r) => r.status === "rejected" || r.value.error);
   if (failed.length > 0) {
     console.error(`Failed to send ${failed.length} notification emails`);
   }

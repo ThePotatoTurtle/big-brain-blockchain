@@ -1,5 +1,5 @@
-import { getTransactionsPage } from "@/lib/transaction-query";
-import { filtersFromParams } from "@/lib/transaction-filters";
+import { countUncategorised, getTransactionsPage } from "@/lib/transaction-query";
+import { filtersFromParams, filtersToQuery } from "@/lib/transaction-filters";
 import TransactionList from "@/components/TransactionList";
 import AskLedger from "@/components/AskLedger";
 
@@ -19,12 +19,19 @@ export default async function TransactionsPage({
   });
   // Main ledger only — trips have their own pages
   const { transactions, total } = await getTransactionsPage({ tripId: null, skip: 0, take: 20, filters });
+  const uncategorised = await countUncategorised();
 
   return (
     <div className="max-w-2xl mx-auto px-4 py-6">
       <h1 className="text-lg font-bold mb-4">Transactions</h1>
       <AskLedger />
-      <TransactionList initialTransactions={transactions} initialTotal={total} initialFilters={filters} />
+      <TransactionList
+        key={filtersToQuery(filters)}
+        initialTransactions={transactions}
+        initialTotal={total}
+        initialFilters={filters}
+        initialUncategorised={uncategorised}
+      />
     </div>
   );
 }

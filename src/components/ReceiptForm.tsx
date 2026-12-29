@@ -2,9 +2,10 @@
 
 import { useState, useMemo, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import NextImage from "next/image";
 import { USERS } from "@/lib/users";
-import { todayString, dollarsToCents, centsToDisplay } from "@/lib/utils";
-import { computeProRataShares, formatReceiptNotes } from "@/lib/receipt";
+import { todayString, centsToDisplay } from "@/lib/utils";
+import { computeProRataShares, formatReceiptNotes, validReceiptPrice } from "@/lib/receipt";
 import { toMinorUnits, formatMoney, type TripConfig, type TripCurrency } from "@/lib/trips";
 import type { CreateTransactionRequest } from "@/lib/types";
 import AmountChips from "./AmountChips";
@@ -129,6 +130,9 @@ export default function ReceiptForm({
   // Receipt file
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [receiptPreviewUrl, setReceiptPreviewUrl] = useState<string | null>(null);
+  useEffect(() => () => {
+    if (receiptPreviewUrl) URL.revokeObjectURL(receiptPreviewUrl);
+  }, [receiptPreviewUrl]);
 
   // Header fields
   const [date, setDate] = useState(todayString());
@@ -178,7 +182,6 @@ export default function ReceiptForm({
       totalAmountCents: totalCents,
       primaryPayerUserId: primaryPayerId,
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, totalCents, primaryPayerId, currencyDef.decimals]);
 
   const sharesSumCents = computedShares.reduce((s, sh) => s + sh.amountCents, 0);
@@ -195,7 +198,7 @@ export default function ReceiptForm({
     ? payers.reduce((sum, p) => sum + toMinor(p.amount), 0)
     : totalCents;
   const payersMatch = isMultiPayer
-    ? totalCents > 0 && payersSumCents === totalCents
+    ? totalCents > 0 && payersSumCents === totalCents && payers.every((p) => toMinor(p.amount) > 0)
     : true;
 
   // Trips allow self-entries (payer is the only person assigned)
@@ -206,7 +209,7 @@ export default function ReceiptForm({
   // What the scanner left blank and the person hasn't filled in yet
   const unclearList = [
     ...unclearHeader.fields.map((f) => ({
-      label: f === "date" ? "Date" : "Restaurant name",
+      label: f === "date" ? "Date" : "Merchant name",
       note: unclearHeader.note,
     })),
     ...items.flatMap((it, i) =>
@@ -223,7 +226,7 @@ export default function ReceiptForm({
     ),
   ];
   // A blank price would silently count as zero, so it has to be filled in
-  const priceStillUnclear = items.some((it) => it.unclear?.includes("totalPrice"));
+  const priceStillUnclear = items.some((it) => !validReceiptPrice(it.totalPrice, currencyDef.decimals));
 
   const canSubmit =
     phase === "edit" &&
@@ -341,13 +344,12 @@ export default function ReceiptForm({
         }) => {
           const flagged = li.unclearFields ?? [];
           const qtyUnclear = flagged.includes("quantity");
-          const priceUnclear = flagged.includes("totalAmount") || flagged.includes("unitPrice");
           const qty = li.quantity || 1;
           // With the quantity unknown, a total can't be derived from the unit price or vice versa
           const total: number | null =
-            li.totalAmount ?? (li.unitPrice != null && !qtyUnclear ? li.unitPrice * qty : priceUnclear ? null : 0);
+            li.totalAmount ?? (li.unitPrice != null && !qtyUnclear && !flagged.includes("totalAmount") ? li.unitPrice * qty : null);
           const unit: number | null =
-            li.unitPrice ?? (total != null && !qtyUnclear ? total / qty : null);
+            li.unitPrice ?? (total != null && !qtyUnclear && !flagged.includes("unitPrice") ? total / qty : null);
 
           const unclear: UnclearItemField[] = [];
           if (flagged.includes("description")) unclear.push("description");
@@ -408,7 +410,7 @@ export default function ReceiptForm({
         ) {
           const unit = toMinor(updated.unitPrice);
           const total = unit * updated.quantity;
-          if (unit > 0) {
+          if (validReceiptPrice(updated.unitPrice, currencyDef.decimals)) {
             updated.totalPrice = (total / Math.pow(10, currencyDef.decimals)).toFixed(
               currencyDef.decimals
             );
@@ -495,7 +497,7 @@ export default function ReceiptForm({
 
       // Format notes
       const formattedNotes = formatReceiptNotes(
-        items.filter((it) => it.assignedUserIds.length > 0),
+        items,
         computedShares,
         itemsSubtotalCents,
         totalCents,
@@ -530,7 +532,7 @@ export default function ReceiptForm({
               currency: currencyDef.code,
               category,
               paymentMethod:
-                (method === "Others" ? methodOther.trim() : method) || undefined,
+                (method === "Other" ? methodOther.trim() : method) || undefined,
             }
           : {}),
       };
@@ -594,10 +596,10 @@ export default function ReceiptForm({
             }`}
           >
             {receiptPreviewUrl ? (
-              <img
+              <NextImage unoptimized width={144} height={144}
                 src={receiptPreviewUrl}
                 alt="Receipt preview"
-                className="h-full max-h-36 object-contain rounded"
+                className="h-full w-auto max-h-36 object-contain rounded"
               />
             ) : (
               <div className="text-center">
@@ -670,10 +672,10 @@ export default function ReceiptForm({
           {/* Receipt thumbnail */}
           {receiptPreviewUrl && (
             <div className="flex justify-end">
-              <img
+              <NextImage unoptimized width={64} height={64}
                 src={receiptPreviewUrl}
                 alt="Receipt"
-                className="h-16 rounded border border-border object-contain cursor-pointer hover:opacity-80"
+                className="h-16 w-auto rounded border border-border object-contain cursor-pointer hover:opacity-80"
                 onClick={() => window.open(receiptPreviewUrl, "_blank")}
               />
             </div>
@@ -721,7 +723,7 @@ export default function ReceiptForm({
             </div>
             <div>
               <label className="block text-xs text-muted mb-1">
-                Restaurant / description
+                Merchant or description
               </label>
               <input
                 type="text"
@@ -730,7 +732,7 @@ export default function ReceiptForm({
                   setItem(e.target.value);
                   clearHeaderFlag("item");
                 }}
-                placeholder="Restaurant name..."
+                placeholder="Store or restaurant name"
                 className={`w-full bg-background border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent ${
                   unclearHeader.fields.includes("item") ? "border-amber-500" : "border-border"
                 }`}
@@ -796,16 +798,14 @@ export default function ReceiptForm({
                     onChange={(e) => setMethod(e.target.value)}
                     className={`w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent ${method === "" ? "text-muted" : ""}`}
                   >
-                    <option value="" disabled>
-                      Select...
-                    </option>
+                    <option value="">None</option>
                     {trip.paymentMethods.map((m) => (
                       <option key={m} value={m}>
                         {m}
                       </option>
                     ))}
                   </select>
-                  {method === "Others" && (
+                  {method === "Other" && (
                     <input
                       type="text"
                       value={methodOther}
@@ -1022,6 +1022,7 @@ export default function ReceiptForm({
                   item={it}
                   members={members}
                   symbol={currencyDef.symbol}
+                  decimals={currencyDef.decimals}
                   onUpdate={(patch) => updateItem(idx, patch)}
                   onRemove={() => removeItem(idx)}
                   onToggleUser={(uid) => toggleUserOnItem(idx, uid)}
@@ -1052,8 +1053,7 @@ export default function ReceiptForm({
             )}
             {unassignedCount > 0 && (
               <div className="mt-1 text-xs text-amber-400">
-                {unassignedCount} item{unassignedCount > 1 ? "s" : ""}{" "}
-                unassigned
+                {unassignedCount} unassigned · Full bill split by assigned items
               </div>
             )}
           </div>
@@ -1160,6 +1160,7 @@ function ReceiptItemRow({
   onClearAll,
   members = [...USERS],
   symbol = "$",
+  decimals = 2,
 }: {
   item: ReceiptItem;
   onUpdate: (patch: Partial<ReceiptItem>) => void;
@@ -1169,6 +1170,7 @@ function ReceiptItemRow({
   onClearAll: () => void;
   members?: { id: number; name: string; color: string }[];
   symbol?: string;
+  decimals?: number;
 }) {
   const [dropdownOpen, setDropdownOpen] = useState(false);
   // Open upward when there isn't room below. The menu is absolutely positioned,
@@ -1214,7 +1216,8 @@ function ReceiptItemRow({
   // Outline the fields the scanner left blank until the person fills them in
   const unclear = item.unclear ?? [];
   const borderFor = (field: UnclearItemField) =>
-    unclear.includes(field) ? "border-amber-500" : "border-border";
+    unclear.includes(field) || (field === "totalPrice" && !validReceiptPrice(item.totalPrice, decimals))
+      ? "border-amber-500" : "border-border";
 
   return (
     <div className="bg-background rounded-lg p-3 space-y-2">

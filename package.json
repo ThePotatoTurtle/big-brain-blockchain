@@ -7,11 +7,14 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "tsx --test scripts/categories.test.ts scripts/entry-ui.test.ts",
     "postinstall": "prisma generate",
     "voice-eval": "tsx scripts/voice-eval.ts",
     "receipt-eval": "tsx scripts/receipt-eval.ts",
     "review-preview": "tsx scripts/review-preview.ts",
     "ask-eval": "tsx scripts/ask-eval.ts",
+    "category-eval": "tsx scripts/category-eval.ts",
+    "test:categories": "tsx --test scripts/categories.test.ts",
     "ledger-check": "tsx scripts/ledger-check.ts"
   },
   "prisma": {

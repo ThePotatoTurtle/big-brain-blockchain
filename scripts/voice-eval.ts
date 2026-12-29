@@ -565,7 +565,8 @@ async function main() {
   if (filters.length === 0) {
     console.log(`\n── unit (no API calls) ${"─".repeat(42)}`);
     for (const [name, ok] of unit) {
-      ok ? pass++ : fail++;
+      if (ok) pass++;
+      else fail++;
       console.log(`  ${ok ? "PASS" : "FAIL"}  ${name}`);
     }
   }
@@ -596,7 +597,8 @@ async function main() {
         (u.input_tokens * 3 + (u.cache_read_input_tokens ?? 0) * 0.3 + u.output_tokens * 15) / 1e6;
 
       const errs = c.check(parsed);
-      errs.length ? fail++ : pass++;
+      if (errs.length) fail++;
+      else pass++;
       console.log(`  ${errs.length ? "FAIL" : "PASS"}  ${c.id}`);
       if (errs.length) {
         console.log(`        want: ${c.want}`);

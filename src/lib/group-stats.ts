@@ -1,13 +1,13 @@
 import { prisma } from "@/lib/db";
 import { USERS } from "@/lib/users";
 import { countsAsSpending } from "@/lib/categories";
-import { placeKey } from "@/lib/review";
-import { resolveSplit, type Split } from "@/lib/entry-split";
+import { categoryYear, placeKey, type CategoryYear, type SpendingEntry } from "@/lib/category-stats";
+import { reportedExpense } from "@/lib/entry-split";
 import { todayString } from "@/lib/utils";
 
 /**
  * Numbers for the Stats page. Main ledger only, and "spent" follows the same
- * rule as the review cards (no currency exchange, rebates or trip transfers).
+ * rule as the review cards (no currency exchange, paybacks or trip transfers).
  */
 
 export interface PersonStats {
@@ -28,6 +28,8 @@ export interface GroupStats {
   spentCents: number;
   entries: number;
   biggest: { id: number; item: string; amountCents: number; date: string } | null;
+  categoryReport: CategoryYear;
+  estimatedSplits: number;
   /** Always every year, whatever period is chosen. [year][month 0-11] */
   calendar: { year: number; months: { spentCents: number; count: number }[] }[];
   people: PersonStats[];
@@ -46,10 +48,11 @@ const daysBetween = (from: string, to: string) =>
   Math.round((new Date(to).getTime() - new Date(from).getTime()) / DAY_MS);
 
 export async function getGroupStats(yearParam: number | null): Promise<GroupStats> {
+  const today = todayString();
   const all = await prisma.transaction.findMany({
-    where: { status: "confirmed", tripId: null },
+    where: { status: "confirmed", tripId: null, date: { lte: new Date(today) } },
     include: { lines: true },
-    orderBy: [{ date: "asc" }, { createdAt: "asc" }],
+    orderBy: [{ date: "asc" }, { createdAt: "asc" }, { id: "asc" }],
   });
 
   const years = [...new Set(all.map((t) => t.date.getUTCFullYear()))].sort((a, b) => b - a);
@@ -70,27 +73,23 @@ export async function getGroupStats(yearParam: number | null): Promise<GroupStat
   const days = new Map<string, { count: number; amountCents: number }>();
   let spentCents = 0;
   let entries = 0;
+  const spending: SpendingEntry[] = [];
+  let estimatedSplits = 0;
   let biggest: GroupStats["biggest"] = null;
   let biggestShare: GroupStats["biggestShare"] = null;
 
   for (const t of all) {
     if (t.type !== "expense" || t.transferJson || !countsAsSpending(t.category)) continue;
     const date = iso(t.date);
-    const { payers, shares } = resolveSplit({
-      totalAmountCents: t.totalAmountCents,
-      payers: t.payersJson as Split | null,
-      shares: t.sharesJson as Split | null,
-      lines: t.lines,
-    });
-    // A few entries from 2023 moved more money than the total written on them;
-    // adding up the shares keeps "spent" equal to everyone's shares together
-    const total = shares.reduce((sum, s) => sum + s.amountCents, 0);
+    const { payers, shares, total, estimated } = reportedExpense(t);
+    spending.push({ id: t.id, date, category: t.category, amountCents: total, item: t.item, notes: t.notes });
 
     const cell = calendar.get(t.date.getUTCFullYear())![t.date.getUTCMonth()];
     cell.spentCents += total;
     cell.count++;
     if (!inPeriod(date)) continue;
 
+    if (estimated) estimatedSplits++;
     spentCents += total;
     entries++;
     for (const p of payers) people.get(p.userId)!.frontedCents += p.amountCents;
@@ -132,7 +131,6 @@ export async function getGroupStats(yearParam: number | null): Promise<GroupStat
   }
 
   // ---- days below zero: hold each balance until the next day it changes ----
-  const today = todayString();
   const lastDay = year !== null && `${year}-12-31` < today ? `${year}-12-31` : today;
   // Not before the ledger existed
   const began = all[0] ? iso(all[0].date) : today;
@@ -167,6 +165,8 @@ export async function getGroupStats(yearParam: number | null): Promise<GroupStat
   return {
     years,
     year,
+    categoryReport: categoryYear(spending, year ?? Number((spending.at(-1)?.date ?? today).slice(0, 4)), today),
+    estimatedSplits,
     spentCents,
     entries,
     biggest,

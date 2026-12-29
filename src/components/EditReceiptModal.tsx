@@ -3,11 +3,12 @@
 import { useState, useMemo } from "react";
 import { USERS } from "@/lib/users";
 import { centsToDisplay } from "@/lib/utils";
-import { computeProRataShares, formatReceiptNotes, parseReceiptNotes } from "@/lib/receipt";
+import { computeProRataShares, formatReceiptNotes, parseReceiptNotes, receiptUserNotes, validReceiptPrice } from "@/lib/receipt";
 import { ReceiptItemRow } from "@/components/ReceiptForm";
 import { toMinorUnits, formatMoney, type TripConfig, type TripCurrency } from "@/lib/trips";
 import type { TransactionWithDetails } from "@/lib/types";
 import AmountChips from "./AmountChips";
+import CategorySelect from "./CategorySelect";
 
 const CAD_DEFAULT: TripCurrency = { code: "CAD", symbol: "$", decimals: 2 };
 
@@ -26,10 +27,10 @@ export default function EditReceiptModal({
   onSaved,
 }: {
   transaction: TransactionWithDetails;
-  /** When set: trip members only, entry currency honored, category/method editable. */
+  /** When set: trip members only, entry currency honored, trip categories, method editable. */
   trip?: TripConfig;
   onClose: () => void;
-  onSaved: (refreshed: TransactionWithDetails[]) => void;
+  onSaved: () => void;
 }) {
   const members = trip ? USERS.filter((u) => trip.memberIds.includes(u.id)) : [...USERS];
   const currencyDef: TripCurrency =
@@ -60,12 +61,15 @@ export default function EditReceiptModal({
 
   const [date, setDate] = useState(t.date);
   const [item, setItem] = useState(t.item);
-  const [notes, setNotes] = useState(""); // user-level notes (not the receipt block)
+  const [notes, setNotes] = useState(() => receiptUserNotes(t.notes));
   const [totalAmount, setTotalAmount] = useState(minorToInput(total));
   const [payers, setPayers] = useState<PayerEntry[]>(initPayers);
   const [items, setItems] = useState(parsedItems);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  // Everything except the category, to tell when that is all that changed
+  const contents = JSON.stringify([date, item, notes, totalAmount, payers, items]);
+  const [savedContents] = useState(contents);
 
   // Trip fields. A renamed/removed category can't be saved back (the API
   // rejects unknown categories), so start unset and surface the old value.
@@ -74,9 +78,9 @@ export default function EditReceiptModal({
   const [category, setCategory] = useState(legacyCategory ? "" : t.category ?? "");
   const initMethodKnown = !t.paymentMethod || (trip?.paymentMethods.includes(t.paymentMethod) ?? false);
   const [method, setMethod] = useState(
-    t.paymentMethod ? (initMethodKnown ? t.paymentMethod : "Others") : ""
+    t.paymentMethod ? (initMethodKnown ? t.paymentMethod : "Other") : ""
   );
-  const [methodOther, setMethodOther] = useState(initMethodKnown ? "" : t.paymentMethod ?? "");
+  const [methodOther, setMethodOther] = useState(initMethodKnown && t.paymentMethod !== "Other" ? "" : t.paymentMethod ?? "");
 
   const isMultiPayer = payers.length > 1;
   const primaryPayerId = payers[0]?.userId ?? 0;
@@ -95,7 +99,6 @@ export default function EditReceiptModal({
     })),
     totalAmountCents: totalCents,
     primaryPayerUserId: primaryPayerId,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [items, totalCents, primaryPayerId, currencyDef.decimals]);
 
   const sharesSumCents = computedShares.reduce((s, sh) => s + sh.amountCents, 0);
@@ -108,9 +111,15 @@ export default function EditReceiptModal({
   // Trips allow self entries (payer is the only person assigned)
   const hasOtherThanPayer = !!trip || computedShares.some((s) => !payerUserIds.has(s.userId));
 
-  const canSubmit =
+  // Saved on its own, without rewriting the amounts
+  const onlyCategoryChanged =
+    !trip && contents === savedContents && category !== (t.category ?? "");
+
+  const canSubmit = onlyCategoryChanged ||
     item.trim() && date &&
-    payers.every((p) => p.userId > 0) &&
+    payers.length > 0 && payerUserIds.size === payers.length &&
+    payers.every((p) => p.userId > 0 && (!isMultiPayer || toMinor(p.amount) > 0)) &&
+    items.every((it) => validReceiptPrice(it.totalPrice, currencyDef.decimals)) &&
     payersMatch && totalCents > 0 &&
     assignedItemCount > 0 && hasOtherThanPayer && sharesMatch &&
     (!trip || category !== "");
@@ -121,7 +130,7 @@ export default function EditReceiptModal({
       const updated = { ...it, ...patch };
       if (("unitPrice" in patch || "quantity" in patch) && !("totalPrice" in patch)) {
         const unit = toMinor(updated.unitPrice);
-        if (unit > 0) updated.totalPrice = minorToInput(unit * updated.quantity);
+        if (validReceiptPrice(updated.unitPrice, currencyDef.decimals)) updated.totalPrice = minorToInput(unit * updated.quantity);
       }
       return updated;
     }));
@@ -131,7 +140,8 @@ export default function EditReceiptModal({
     setItems((prev) => prev.map((it, i) => {
       if (i !== itemIdx) return it;
       const ids = new Set(it.assignedUserIds);
-      ids.has(userId) ? ids.delete(userId) : ids.add(userId);
+      if (ids.has(userId)) ids.delete(userId);
+      else ids.add(userId);
       return { ...it, assignedUserIds: Array.from(ids) };
     }));
   };
@@ -142,7 +152,7 @@ export default function EditReceiptModal({
     setError("");
     try {
       const formattedNotes = formatReceiptNotes(
-        items.filter((it) => it.assignedUserIds.length > 0),
+        items,
         computedShares,
         itemsSubtotalCents,
         totalCents,
@@ -154,10 +164,11 @@ export default function EditReceiptModal({
         : [{ userId: primaryPayerId, amountCents: totalCents }];
 
       const res = await fetch("/api/transactions", {
-        method: "PUT",
+        method: onlyCategoryChanged ? "PATCH" : "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+        body: JSON.stringify(onlyCategoryChanged ? { id: t.id, category: category || null } : {
           id: t.id,
+          editVersion: t.editVersion,
           type: "expense",
           date,
           item: item.trim(),
@@ -171,9 +182,9 @@ export default function EditReceiptModal({
                 currency: currencyDef.code,
                 category,
                 paymentMethod:
-                  (method === "Others" ? methodOther.trim() : method) || undefined,
+                  (method === "Other" ? methodOther.trim() : method) || null,
               }
-            : {}),
+            : category === (t.category ?? "") ? {} : { category: category || null }),
         }),
       });
 
@@ -182,12 +193,7 @@ export default function EditReceiptModal({
         throw new Error(data.error || "Failed to update");
       }
 
-      // Refresh list (trip-scoped when editing a trip entry)
-      const refreshRes = await fetch(
-        `/api/transactions?page=1&limit=100${trip ? `&trip=${trip.slug}` : ""}`
-      );
-      const refreshData = await refreshRes.json();
-      onSaved(refreshData.transactions);
+      onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong");
     } finally {
@@ -206,18 +212,20 @@ export default function EditReceiptModal({
         </h3>
 
         {/* Date & Item */}
-        <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 min-[460px]:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs text-muted mb-1">Date</label>
             <input type="date" value={date} onChange={(e) => setDate(e.target.value)}
               className="w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent appearance-none" />
           </div>
           <div>
-            <label className="block text-xs text-muted mb-1">Restaurant</label>
+            <label className="block text-xs text-muted mb-1">Merchant or description</label>
             <input type="text" value={item} onChange={(e) => setItem(e.target.value)}
               className="w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent" />
           </div>
         </div>
+
+        {!trip && <CategorySelect value={category} onChange={setCategory} />}
 
         {/* Trip fields */}
         {trip && (
@@ -245,10 +253,10 @@ export default function EditReceiptModal({
                 onChange={(e) => setMethod(e.target.value)}
                 className={`w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent ${method === "" ? "text-muted" : ""}`}
               >
-                <option value="" disabled>Select...</option>
+                <option value="">None</option>
                 {trip.paymentMethods.map((m) => <option key={m} value={m}>{m}</option>)}
               </select>
-              {method === "Others" && (
+              {method === "Other" && (
                 <input
                   type="text"
                   value={methodOther}
@@ -263,7 +271,7 @@ export default function EditReceiptModal({
 
         <div>
           <label className="block text-xs text-muted mb-1">Notes (optional)</label>
-          <input type="text" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Any extra details..."
+          <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Any extra details..."
             className="w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent" />
         </div>
 
@@ -335,6 +343,7 @@ export default function EditReceiptModal({
               <ReceiptItemRow key={idx} item={it}
                 members={members}
                 symbol={currencyDef.symbol}
+                decimals={currencyDef.decimals}
                 onUpdate={(patch) => updateItem(idx, patch)}
                 onRemove={() => setItems((prev) => prev.filter((_, i) => i !== idx))}
                 onToggleUser={(uid) => toggleUserOnItem(idx, uid)}
@@ -352,7 +361,7 @@ export default function EditReceiptModal({
               )}
             </div>
           )}
-          {unassignedCount > 0 && <div className="mt-1 text-xs text-amber-400">{unassignedCount} item{unassignedCount > 1 ? "s" : ""} unassigned</div>}
+          {unassignedCount > 0 && <div className="mt-1 text-xs text-amber-400">{unassignedCount} unassigned · Full bill split by assigned items</div>}
         </div>
 
         {/* Split summary */}

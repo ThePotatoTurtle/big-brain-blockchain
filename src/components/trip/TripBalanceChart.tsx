@@ -11,7 +11,7 @@ import {
   ReferenceLine,
   ResponsiveContainer,
 } from "recharts";
-import { getUserById } from "@/lib/users";
+import { getUserById, getUserColor } from "@/lib/users";
 import { formatMoney, type TripCurrency } from "@/lib/trips";
 import ScaleToggle from "../ScaleToggle";
 import { buildAxis, makeSymlogScale, type AxisScale } from "@/lib/chart-scale";
@@ -159,9 +159,9 @@ export default function TripBalanceChart({
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-opacity ${
                 isHidden ? "opacity-30" : "opacity-100"
               }`}
-              style={{ backgroundColor: u.color + "20", color: u.color }}
+              style={{ backgroundColor: getUserColor(u.id) + "20", color: getUserColor(u.id) }}
             >
-              <div className="w-2 h-2 rounded-full" style={{ backgroundColor: u.color }} />
+              <div className="w-2 h-2 rounded-full" style={{ backgroundColor: getUserColor(u.id) }} />
               {u.name}
             </button>
           );
@@ -202,9 +202,9 @@ export default function TripBalanceChart({
               key={u.id}
               type="monotone"
               dataKey={u.name}
-              stroke={u.color}
+              stroke={getUserColor(u.id)}
               strokeWidth={1.5}
-              dot={false}
+              dot={chartData.length === 1 ? { r: 3 } : false}
               activeDot={{ r: 3.5 }}
               hide={hidden.has(u.id)}
               connectNulls

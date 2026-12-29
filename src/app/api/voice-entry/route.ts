@@ -63,7 +63,7 @@ type SttResult =
   | { ok: false; status: number; detail: string; via: string };
 
 /**
- * Transcribe via multipart first, falling back to the JSON/base64 shape.
+ * Transcribe via multipart, falling back to Whisper for unsupported containers.
  *
  * Multipart is preferred: the provider receives the filename and content type
  * (useful for container sniffing, which matters for the MP4/AAC that iOS Safari
@@ -72,7 +72,6 @@ type SttResult =
 async function transcribe(
   bytes: Buffer,
   mime: string,
-  format: string,
   filename: string,
   key: string
 ): Promise<SttResult> {
@@ -137,9 +136,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const formData = await request.formData();
-  const file = formData.get("audio") as File | null;
-  if (!file) {
+  const formData = await request.formData().catch(() => null);
+  const file = formData?.get("audio");
+  if (!formData || !file || typeof file === "string" || !file.size) {
     return NextResponse.json({ error: "No audio provided" }, { status: 400 });
   }
   if (file.size > MAX_AUDIO_BYTES) {
@@ -164,7 +163,6 @@ export async function POST(request: NextRequest) {
     const result = await transcribe(
       bytes,
       file.type || "application/octet-stream",
-      format,
       file.name || `audio.${format}`,
       OPENROUTER_API_KEY
     );
@@ -233,7 +231,7 @@ export async function POST(request: NextRequest) {
       ],
     });
 
-    if (message.stop_reason === "refusal") {
+    if (message.stop_reason !== "end_turn") {
       return NextResponse.json(
         { error: "Could not process that recording" },
         { status: 422 }

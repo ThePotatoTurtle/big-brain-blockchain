@@ -16,7 +16,8 @@ export async function getPersonStatement(userId: number): Promise<PersonStatemen
   lines.sort(
     (a, b) =>
       a.transaction.date.getTime() - b.transaction.date.getTime() ||
-      a.transaction.createdAt.getTime() - b.transaction.createdAt.getTime()
+      a.transaction.createdAt.getTime() - b.transaction.createdAt.getTime() ||
+      a.transaction.id - b.transaction.id
   );
 
   let running = 0;

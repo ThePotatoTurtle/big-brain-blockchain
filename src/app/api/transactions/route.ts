@@ -1,6 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import { prisma } from "@/lib/db";
-import { USERS, getUserById } from "@/lib/users";
+import { getUserById } from "@/lib/users";
 import {
   computeExpenseLines,
   computeSettlementLines,
@@ -9,49 +9,79 @@ import {
 import { sendExpenseNotifications } from "@/lib/email";
 import { sendDiscordNotification } from "@/lib/discord";
 import { getTripBySlug } from "@/lib/trips";
-import { getTransactionsPage } from "@/lib/transaction-query";
-import { filtersFromParams } from "@/lib/transaction-filters";
+import { getTransactionsPage, countUncategorised, editVersion } from "@/lib/transaction-query";
+import { MAIN_EXPENSE } from "@/lib/main-expense";
+import { lockOpenTrip, TripClosed } from "@/lib/trip-lock";
+import { filtersFromParams, validLedgerDate, validLedgerId } from "@/lib/transaction-filters";
 import { findPossibleDuplicate, type DuplicateResponse } from "@/lib/duplicates";
 import { deleteWithSnapshot } from "@/lib/restore";
+import { isCategory } from "@/lib/categories";
+import { categoriseExpense } from "@/lib/categorise";
 import type { CreateTransactionRequest } from "@/lib/types";
 
-/**
- * Validate trip fields on a create/update request. Returns an error string,
- * or null if valid. Trips lock after their balances transfer to the main ledger.
- */
-async function checkTrip(body: {
-  tripId?: string;
-  currency?: string;
-  category?: string;
-}): Promise<string | null> {
-  if (!body.tripId) return null;
-  const trip = getTripBySlug(body.tripId);
-  if (!trip) return `Unknown trip: ${body.tripId}`;
-  if (body.currency && !trip.currencies.some((c) => c.code === body.currency)) {
-    return `Currency ${body.currency} not enabled for ${trip.name}`;
-  }
-  if (body.category && !trip.categories.includes(body.category)) {
-    return `Unknown category: ${body.category}`;
-  }
-  const meta = await prisma.tripMeta.findUnique({ where: { slug: body.tripId } });
-  if (meta?.transferredAt) {
-    return `${trip.name} is locked (balances were transferred to the main ledger)`;
-  }
-  return null;
-}
-
-/** Locked-trip guard for edits/deletes of an existing transaction. */
-async function checkExistingTripLock(tripId: string | null): Promise<string | null> {
-  if (!tripId) return null;
-  const meta = await prisma.tripMeta.findUnique({ where: { slug: tripId } });
-  if (meta?.transferredAt) {
-    const trip = getTripBySlug(tripId);
-    return `${trip?.name ?? tripId} is locked (balances were transferred to the main ledger)`;
-  }
-  return null;
-}
+// Allow the post-response classifier time for its retry.
+export const maxDuration = 60;
 
 type Amounts = { userId: number; amountCents: number }[];
+
+function isAmount(value: number) {
+  return Number.isInteger(value) && Math.abs(value) <= 2_147_483_647;
+}
+
+/** Validate gross amounts too. A self-share or two fractional amounts can
+ * cancel out in the net lines and otherwise bypass the database constraints. */
+function prepareEntry(body: CreateTransactionRequest, tripId: string | null, existingCategory?: string | null) {
+  if (!body || !validLedgerDate(body.date)) return "Invalid transaction date";
+  if (body.tripId != null && body.tripId !== tripId) return "Cannot change the ledger";
+  const trip = tripId == null ? undefined : getTripBySlug(tripId);
+  if (tripId != null && !trip) return "Unknown trip";
+  if (body.currency != null && !(trip ? trip.currencies.some((c) => c.code === body.currency) : body.currency === "CAD")) {
+    return "Currency not enabled for this ledger";
+  }
+  if (body.category != null && !(trip ? trip.categories.includes(body.category) : isCategory(body.category))) {
+    return "Unknown category";
+  }
+  if (body.attachmentUrls != null && (!Array.isArray(body.attachmentUrls) ||
+      body.attachmentUrls.some((a) => typeof a?.fileUrl !== "string" || typeof a?.fileName !== "string"))) {
+    return "Invalid attachment";
+  }
+  if ((body.item != null && typeof body.item !== "string") ||
+      (body.notes != null && typeof body.notes !== "string") ||
+      (body.paymentMethod != null && typeof body.paymentMethod !== "string")) {
+    return "Invalid transaction details";
+  }
+  const member = (id: number) => trip ? trip.memberIds.includes(id) : !!getUserById(id);
+  if (!member(body.createdById)) return "Invalid creator";
+  let item = body.item;
+  let lines;
+  if (body.type === "expense") {
+    if (typeof item !== "string" || !item.trim()) return "Item is required";
+    if (trip && !(body.category ?? existingCategory)) return "Category is required for trip expenses";
+    if (!isAmount(body.totalAmountCents) || !body.totalAmountCents) return "Invalid expense total";
+    for (const [label, amounts] of [["Payers", body.payers], ["Shares", body.shares]] as const) {
+      if (!Array.isArray(amounts) || amounts.some((a) => !a || !member(a.userId) || !isAmount(a.amountCents))) {
+        return `Invalid ${label.toLowerCase()}`;
+      }
+      if (new Set(amounts.map((a) => a.userId)).size !== amounts.length) return `Duplicate user in ${label.toLowerCase()}`;
+      const sum = amounts.reduce((s, a) => s + a.amountCents, 0);
+      if (sum !== body.totalAmountCents) return `${label} sum (${sum}) does not match total (${body.totalAmountCents})`;
+    }
+    if (body.payers.some((p) => p.amountCents === 0)) return "Each payer must have a nonzero amount";
+    lines = computeExpenseLines(body.payers, body.shares);
+  } else if (body.type === "settlement") {
+    if (!member(body.fromUserId) || !member(body.toUserId)) return "Invalid settlement user";
+    if (body.fromUserId === body.toUserId) return "From and To users must be different";
+    if (!isAmount(body.amountCents) || body.amountCents <= 0) return "Settlement amount must be positive";
+    lines = computeSettlementLines(body.fromUserId, body.toUserId, body.amountCents);
+    if (!item || item === "Settlement") {
+      item = `${getUserById(body.fromUserId)?.name} paid ${getUserById(body.toUserId)?.name}`;
+    }
+  } else {
+    return "Invalid transaction type";
+  }
+  if (lines.some((l) => !isAmount(l.amount)) || !validateZeroSum(lines)) return "Invalid ledger amounts";
+  return { lines, item };
+}
 
 /** Pick out image attachment URLs (Discord can only embed images, not PDFs). */
 function imageUrlsFrom(
@@ -65,11 +95,13 @@ function imageUrlsFrom(
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
-  const page = parseInt(searchParams.get("page") ?? "1");
-  const limit = parseInt(searchParams.get("limit") ?? "20");
+  const page = Number(searchParams.get("page") ?? "1");
+  const limit = Number(searchParams.get("limit") ?? "20");
   // offset (rows already loaded) takes precedence over page when given
-  const offset = parseInt(searchParams.get("offset") ?? "");
-  const skip = Number.isFinite(offset) && offset >= 0 ? offset : (page - 1) * limit;
+  const skip = searchParams.has("offset") ? Number(searchParams.get("offset")) : (page - 1) * limit;
+  if (!validLedgerId(page) || !validLedgerId(limit) || (skip !== 0 && !validLedgerId(skip))) {
+    return NextResponse.json({ error: "Invalid pagination" }, { status: 400 });
+  }
   // trip=<slug> returns that trip's entries; otherwise main ledger only
   const tripId = searchParams.get("trip");
 
@@ -84,6 +116,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       transactions,
       total,
+      uncategorised: tripId ? undefined : await countUncategorised(),
       page,
       totalPages: Math.ceil(total / limit),
     });
@@ -98,8 +131,8 @@ export async function GET(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const { id } = await request.json();
-    if (!id || typeof id !== "number") {
+    const { id } = (await request.json().catch(() => null)) ?? {};
+    if (!validLedgerId(id)) {
       return NextResponse.json({ error: "Missing transaction id" }, { status: 400 });
     }
 
@@ -109,16 +142,10 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
     }
 
-    const lockError = await checkExistingTripLock(transaction.tripId);
-    if (lockError) {
-      return NextResponse.json({ error: lockError }, { status: 403 });
+    if (transaction.transferJson) {
+      return NextResponse.json({ error: "Trip closures cannot be deleted" }, { status: 403 });
     }
-
-    // Currency conversions create a linked pair (foreign reversal + CAD add).
-    // Delete the whole batch together so balances don't double-count.
-    const deleted = await deleteWithSnapshot(
-      transaction.conversionBatchId ? { conversionBatchId: transaction.conversionBatchId } : { id }
-    );
+    const deleted = await deleteWithSnapshot(transaction);
     if (deleted.length === 0) {
       return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
     }
@@ -139,17 +166,45 @@ export async function DELETE(request: NextRequest) {
     // The page offers to put it back (POST /api/transactions/restore)
     return NextResponse.json({ success: true, deleted });
   } catch (error) {
+    if (error instanceof TripClosed) return NextResponse.json({ error: error.message }, { status: 403 });
     console.error("Failed to delete transaction:", error);
     return NextResponse.json({ error: "Failed to delete transaction" }, { status: 500 });
   }
 }
 
+/**
+ * Set only the category of a main-ledger expense. Kept apart from PUT so that
+ * labelling an old entry can't touch its amounts, and doesn't post to Discord.
+ */
+export async function PATCH(request: NextRequest) {
+  try {
+    const { id, category } = (await request.json().catch(() => null)) ?? {};
+    if (!validLedgerId(id)) {
+      return NextResponse.json({ error: "Missing transaction id" }, { status: 400 });
+    }
+    if (category !== null && !isCategory(category)) {
+      return NextResponse.json({ error: "Unknown category" }, { status: 400 });
+    }
+    const { count } = await prisma.transaction.updateMany({
+      where: { id, ...MAIN_EXPENSE },
+      data: { category },
+    });
+    if (count === 0) {
+      return NextResponse.json({ error: "Expense not found" }, { status: 404 });
+    }
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error("Failed to set category:", error);
+    return NextResponse.json({ error: "Failed to set category" }, { status: 500 });
+  }
+}
+
 export async function PUT(request: NextRequest) {
   try {
-    const body = await request.json();
-    const { id, ...data } = body as { id: number } & CreateTransactionRequest;
+    const body = (await request.json().catch(() => null)) ?? {};
+    const { id, editVersion: expectedVersion, ...data } = body as { id: number; editVersion?: string } & CreateTransactionRequest;
 
-    if (!id || typeof id !== "number") {
+    if (!validLedgerId(id)) {
       return NextResponse.json({ error: "Missing transaction id" }, { status: 400 });
     }
 
@@ -158,20 +213,18 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
     }
 
-    const lockError = await checkExistingTripLock(existing.tripId);
-    if (lockError) {
-      return NextResponse.json({ error: lockError }, { status: 403 });
+    if (existing.transferJson) {
+      return NextResponse.json({ error: "Trip closures cannot be edited" }, { status: 403 });
     }
-    if (data.currency || data.category) {
-      const tripError = await checkTrip({
-        tripId: existing.tripId ?? undefined,
-        currency: data.currency,
-        category: data.category,
-      });
-      if (tripError) {
-        return NextResponse.json({ error: tripError }, { status: 400 });
-      }
+    if (existing.conversionBatchId) {
+      return NextResponse.json({ error: "Currency conversions cannot be edited" }, { status: 403 });
     }
+    if (existing.type !== data.type) {
+      return NextResponse.json({ error: "Cannot change transaction type" }, { status: 400 });
+    }
+    const prepared = prepareEntry(data, existing.tripId, existing.category);
+    if (typeof prepared === "string") return NextResponse.json({ error: prepared }, { status: 400 });
+    const { lines, item } = prepared;
 
     // Settlements keep who paid whom only in their lines; read them before the
     // update replaces them, for the "Changed" lines in the notification.
@@ -181,51 +234,19 @@ export async function PUT(request: NextRequest) {
         : [];
     const previousDate = existing.date.toISOString().split("T")[0];
 
-    let lines;
-    let item = data.item;
-
-    if (data.type === "expense") {
-      const sharesSum = data.shares.reduce((s: number, sh: { amountCents: number }) => s + sh.amountCents, 0);
-      if (sharesSum !== data.totalAmountCents) {
-        return NextResponse.json(
-          { error: `Shares sum (${sharesSum}) does not match total (${data.totalAmountCents})` },
-          { status: 400 }
-        );
-      }
-      const payersSum = data.payers.reduce((s: number, p: { amountCents: number }) => s + p.amountCents, 0);
-      if (payersSum !== data.totalAmountCents) {
-        return NextResponse.json(
-          { error: `Payers sum (${payersSum}) does not match total (${data.totalAmountCents})` },
-          { status: 400 }
-        );
-      }
-      // Payer amounts may be negative (rebate/refund entries) but not zero
-      for (const p of data.payers) {
-        if (p.amountCents === 0) {
-          return NextResponse.json({ error: "Each payer must have a nonzero amount" }, { status: 400 });
-        }
-      }
-      lines = computeExpenseLines(data.payers, data.shares);
-    } else if (data.type === "settlement") {
-      if (data.fromUserId === data.toUserId) {
-        return NextResponse.json({ error: "From and To users must be different" }, { status: 400 });
-      }
-      lines = computeSettlementLines(data.fromUserId, data.toUserId, data.amountCents);
-      if (!item || item === "Settlement") {
-        const from = getUserById(data.fromUserId);
-        const to = getUserById(data.toUserId);
-        item = `${from?.name ?? "?"} paid ${to?.name ?? "?"}`;
-      }
-    } else {
-      return NextResponse.json({ error: "Invalid transaction type" }, { status: 400 });
-    }
-
-    if (!validateZeroSum(lines)) {
-      return NextResponse.json({ error: "Internal error: transaction lines do not sum to zero" }, { status: 500 });
-    }
-
     // Update transaction atomically: delete old lines, create new ones
-    await prisma.$transaction(async (tx) => {
+    const saved = await prisma.$transaction(async (tx) => {
+      await lockOpenTrip(tx, existing.tripId);
+      // Serialize edits before deleting lines. Otherwise two edits can both
+      // delete the old lines and append two independent replacement sets.
+      const current = await tx.$queryRaw<{ updatedAt: Date }[]>`
+        SELECT "updatedAt" FROM "Transaction" WHERE id = ${id} FOR UPDATE
+      `;
+      if (current[0]?.updatedAt.getTime() !== existing.updatedAt.getTime()) return null;
+      if (expectedVersion !== undefined) {
+        const revisions = await tx.transactionLine.findMany({ where: { transactionId: id }, select: { id: true } });
+        if (editVersion(current[0].updatedAt, revisions) !== expectedVersion) return null;
+      }
       await tx.transactionLine.deleteMany({ where: { transactionId: id } });
 
       // Delete old attachments if new ones provided
@@ -233,7 +254,7 @@ export async function PUT(request: NextRequest) {
         await tx.attachment.deleteMany({ where: { transactionId: id } });
       }
 
-      await tx.transaction.update({
+      return tx.transaction.update({
         where: { id },
         data: {
           date: new Date(data.date + "T00:00:00Z"),
@@ -244,8 +265,9 @@ export async function PUT(request: NextRequest) {
           createdById: data.createdById,
           // Trip metadata: only overwrite when provided, otherwise keep existing
           currency: data.currency ?? undefined,
-          paymentMethod: data.paymentMethod ?? undefined,
-          category: data.category ?? undefined,
+          paymentMethod: data.paymentMethod,
+          // On the main ledger it can also be cleared
+          category: data.type === "settlement" ? null : existing.tripId ? data.category ?? undefined : data.category,
           sharesJson: data.type === "expense" ? data.shares : undefined,
           payersJson: data.type === "expense" ? data.payers : undefined,
           lines: {
@@ -258,10 +280,22 @@ export async function PUT(request: NextRequest) {
       });
     });
 
+    if (!saved) {
+      return NextResponse.json({ error: "Entry changed during the edit. Reload and retry." }, { status: 409 });
+    }
+
+    // Explicit null is a deliberate clear. An unchanged field is omitted.
+    if (saved.type === "expense" && !saved.tripId && !saved.category && data.category === undefined) {
+      after(() => categoriseExpense(saved.id, saved.updatedAt));
+    }
+
     // Photos: use newly-uploaded ones if provided, else the entry's existing attachments.
     const editAttachments = data.attachmentUrls
       ? data.attachmentUrls
-      : await prisma.attachment.findMany({ where: { transactionId: id } });
+      : await prisma.attachment.findMany({ where: { transactionId: id } }).catch((error) => {
+          console.error("Could not load attachments for notification:", error);
+          return [];
+        });
     const editImageUrls = imageUrlsFrom(editAttachments);
 
     const previousFrom = previousLines.find((l) => l.amount > 0);
@@ -277,6 +311,7 @@ export async function PUT(request: NextRequest) {
           existing.type === "expense"
             ? {
                 item: existing.item,
+                currency: existing.currency,
                 date: previousDate,
                 totalAmountCents: existing.totalAmountCents,
                 notes: existing.notes,
@@ -302,6 +337,7 @@ export async function PUT(request: NextRequest) {
           ? {
               date: previousDate,
               amountCents: existing.totalAmountCents ?? previousFrom.amount,
+              currency: existing.currency,
               fromUserId: previousFrom.userId,
               toUserId: previousTo.userId,
               notes: existing.notes,
@@ -322,6 +358,7 @@ export async function PUT(request: NextRequest) {
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error instanceof TripClosed) return NextResponse.json({ error: error.message }, { status: 403 });
     console.error("Failed to update transaction:", error);
     return NextResponse.json({ error: "Failed to update transaction" }, { status: 500 });
   }
@@ -329,107 +366,22 @@ export async function PUT(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const body: CreateTransactionRequest = await request.json();
+    const body: CreateTransactionRequest = await request.json().catch(() => null);
 
-    const tripError = await checkTrip(body);
-    if (tripError) {
-      return NextResponse.json({ error: tripError }, { status: 400 });
-    }
-    if (body.tripId && body.type === "expense" && !body.category) {
-      return NextResponse.json(
-        { error: "Category is required for trip expenses" },
-        { status: 400 }
-      );
-    }
+    const prepared = prepareEntry(body, body?.tripId ?? null);
+    if (typeof prepared === "string") return NextResponse.json({ error: prepared }, { status: 400 });
+    const { lines, item } = prepared;
 
-    let lines;
-    let item = body.item;
-
-    if (body.type === "expense") {
-      // Validate shares sum matches total
-      const sharesSum = body.shares.reduce((s, sh) => s + sh.amountCents, 0);
-      if (sharesSum !== body.totalAmountCents) {
-        return NextResponse.json(
-          {
-            error: `Shares sum (${sharesSum}) does not match total (${body.totalAmountCents})`,
-          },
-          { status: 400 }
-        );
-      }
-
-      // Validate payers sum matches total
-      const payersSum = body.payers.reduce((s, p) => s + p.amountCents, 0);
-      if (payersSum !== body.totalAmountCents) {
-        return NextResponse.json(
-          {
-            error: `Payers sum (${payersSum}) does not match total (${body.totalAmountCents})`,
-          },
-          { status: 400 }
-        );
-      }
-
-      // Payer amounts may be negative (rebate/refund entries) but not zero
-      for (const p of body.payers) {
-        if (p.amountCents === 0) {
-          return NextResponse.json(
-            { error: "Each payer must have a nonzero amount" },
-            { status: 400 }
-          );
+    const transaction = await prisma.$transaction(async (tx) => {
+      await lockOpenTrip(tx, body.tripId);
+      if (body.confirmDuplicate !== true) {
+        const possibleDuplicate = await findPossibleDuplicate(tx, body);
+        if (possibleDuplicate) {
+          const payload: DuplicateResponse = { error: "Possible duplicate", possibleDuplicate };
+          return NextResponse.json(payload, { status: 409 });
         }
       }
 
-      lines = computeExpenseLines(body.payers, body.shares);
-    } else if (body.type === "settlement") {
-      if (body.fromUserId === body.toUserId) {
-        return NextResponse.json(
-          { error: "From and To users must be different" },
-          { status: 400 }
-        );
-      }
-
-      lines = computeSettlementLines(
-        body.fromUserId,
-        body.toUserId,
-        body.amountCents
-      );
-
-      // Auto-generate item name for settlements if generic
-      if (!item || item === "Settlement") {
-        const from = getUserById(body.fromUserId);
-        const to = getUserById(body.toUserId);
-        item = `${from?.name ?? "?"} paid ${to?.name ?? "?"}`;
-      }
-    } else {
-      return NextResponse.json(
-        { error: "Invalid transaction type" },
-        { status: 400 }
-      );
-    }
-
-    // Defensive: verify zero-sum
-    if (!validateZeroSum(lines)) {
-      console.error("Zero-sum validation failed:", lines);
-      return NextResponse.json(
-        { error: "Internal error: transaction lines do not sum to zero" },
-        { status: 500 }
-      );
-    }
-
-    // New entries only (edits never ask): hold it back if it looks like a
-    // repeat, until the form resends with confirmDuplicate.
-    if (!body.confirmDuplicate) {
-      const possibleDuplicate = await findPossibleDuplicate(body);
-      if (possibleDuplicate) {
-        const payload: DuplicateResponse = {
-          error: "Possible duplicate",
-          possibleDuplicate,
-        };
-        return NextResponse.json(payload, { status: 409 });
-      }
-    }
-
-    // Create transaction atomically
-    const transaction = await prisma.$transaction(async (tx) => {
       const created = await tx.transaction.create({
         data: {
           date: new Date(body.date + "T00:00:00Z"),
@@ -442,7 +394,7 @@ export async function POST(request: NextRequest) {
           tripId: body.tripId ?? null,
           currency: body.currency ?? "CAD",
           paymentMethod: body.paymentMethod ?? null,
-          category: body.category ?? null,
+          category: (body.type === "expense" && body.category) || null,
           sharesJson: body.type === "expense" ? body.shares : undefined,
           payersJson: body.type === "expense" ? body.payers : undefined,
           lines: {
@@ -471,40 +423,40 @@ export async function POST(request: NextRequest) {
       return { ...created, lines: createdLines };
     });
 
+    if (transaction instanceof NextResponse) return transaction;
+
     // Send notifications (must await — Vercel freezes the function after response)
     const notifications: Promise<unknown>[] = [];
 
     // Email notifications reference the MAIN balance, so skip them for trip entries
     if (body.type === "expense" && !body.tripId) {
-      const balanceResults = await prisma.transactionLine.groupBy({
-        by: ["userId"],
-        _sum: { amount: true },
-        where: { transaction: { status: "confirmed", tripId: null } },
-      });
-      const balanceMap = new Map<number, number>();
-      for (const r of balanceResults) {
-        balanceMap.set(r.userId, r._sum.amount ?? 0);
-      }
-
-      const chargedUsers = transaction.lines
-        .filter((l) => l.amount < 0)
-        .map((l) => {
-          const userInfo = getUserById(l.userId);
-          return {
-            userId: l.userId,
-            name: l.user.name,
-            email: userInfo?.email ?? null,
-            amountCents: l.amount,
-            balanceCents: balanceMap.get(l.userId) ?? 0,
-          };
+      notifications.push((async () => {
+        const balanceResults = await prisma.transactionLine.groupBy({
+          by: ["userId"],
+          _sum: { amount: true },
+          where: { transaction: { status: "confirmed", tripId: null } },
         });
+        const balanceMap = new Map<number, number>();
+        for (const r of balanceResults) {
+          balanceMap.set(r.userId, r._sum.amount ?? 0);
+        }
 
-      const creatorName = getUserById(body.createdById)?.name ?? "Someone";
-      notifications.push(
-        sendExpenseNotifications(creatorName, item, chargedUsers).catch((e) =>
-          console.error("Email notification error:", e)
-        )
-      );
+        const chargedUsers = transaction.lines
+          .filter((l) => l.amount < 0)
+          .map((l) => {
+            const userInfo = getUserById(l.userId);
+            return {
+              userId: l.userId,
+              name: l.user.name,
+              email: userInfo?.email ?? null,
+              amountCents: l.amount,
+              balanceCents: balanceMap.get(l.userId) ?? 0,
+            };
+          });
+
+        const creatorName = getUserById(body.createdById)?.name ?? "Someone";
+        await sendExpenseNotifications(creatorName, item, chargedUsers);
+      })().catch((e) => console.error("Email notification error:", e)));
     }
 
     const postImageUrls = imageUrlsFrom(body.attachmentUrls);
@@ -545,8 +497,14 @@ export async function POST(request: NextRequest) {
 
     await Promise.allSettled(notifications);
 
+    // Once the response is out, so nobody waits for it
+    if (transaction.type === "expense" && !transaction.tripId && !transaction.category && body.category !== null) {
+      after(() => categoriseExpense(transaction.id, transaction.updatedAt));
+    }
+
     return NextResponse.json({ id: transaction.id }, { status: 201 });
   } catch (error) {
+    if (error instanceof TripClosed) return NextResponse.json({ error: error.message }, { status: 400 });
     console.error("Failed to create transaction:", error);
     return NextResponse.json(
       { error: "Failed to create transaction" },

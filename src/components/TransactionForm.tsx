@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { USERS } from "@/lib/users";
-import { todayString, dollarsToCents, splitEvenly, centsToDisplay } from "@/lib/utils";
+import { todayString, dollarsToCents, evaluateExpression, evenShares, centsToDisplay } from "@/lib/utils";
 import type { CreateTransactionRequest } from "@/lib/types";
 import AmountChips from "./AmountChips";
 import DuplicatePrompt, { postTransaction } from "./DuplicatePrompt";
@@ -11,7 +11,7 @@ import type { PossibleDuplicate } from "@/lib/duplicates";
 import VoiceEntryButton from "./VoiceEntryButton";
 import ItemInput from "./ItemInput";
 import type { ItemSuggestion } from "@/lib/item-suggestions";
-import { ENTRY_FORM_ID, PREFILL_EVENT, takePrefill, type EntryPrefill } from "@/lib/entry-prefill";
+import { changesBalances, ENTRY_FORM_ID, PREFILL_EVENT, takePrefill, type EntryPrefill } from "@/lib/entry-prefill";
 import { formItemValue, type VoiceParsedEntry } from "@/lib/voice/schema";
 
 /** Compress large images (esp. PNG clipboard pastes) to JPEG ≤ 4MB */
@@ -109,7 +109,7 @@ export default function TransactionForm() {
   // Auto-fill total from payer amounts in multi-payer mode
   const syncTotalFromPayers = (updatedPayers: PayerEntry[]) => {
     const sum = updatedPayers.reduce((s, p) => s + dollarsToCents(p.amount), 0);
-    setTotalAmount(sum > 0 ? (sum / 100).toFixed(2) : "");
+    setTotalAmount(sum !== 0 ? (sum / 100).toFixed(2) : "");
   };
   const [shares, setShares] = useState<ShareEntry[]>(
     USERS.map((u) => ({ userId: u.id, included: false, amount: "" }))
@@ -169,6 +169,7 @@ export default function TransactionForm() {
 
   const setPretaxAmount = (userId: number, amount: string) => {
     setPretaxAmounts((prev) => ({ ...prev, [userId]: amount }));
+    setShares((prev) => prev.map((s) => ({ ...s, amount: "" })));
   };
 
   /**
@@ -248,15 +249,7 @@ export default function TransactionForm() {
         totalCents !== 0 &&
         participants.length > 0
       ) {
-        const amounts = splitEvenly(Math.abs(totalCents), participants.length).map(
-          (v) => (totalCents < 0 ? -v : v)
-        );
-        const payerId = p.payers[0]?.userId ?? 0;
-        const payerIdx = participants.indexOf(payerId);
-        if (payerIdx > 0) {
-          [amounts[0], amounts[payerIdx]] = [amounts[payerIdx], amounts[0]];
-        }
-        evenByUser = new Map(participants.map((uid, i) => [uid, amounts[i]]));
+        evenByUser = evenShares(totalCents, participants, p.payers[0]?.userId);
       }
 
       const explicitByUser = new Map(
@@ -326,14 +319,12 @@ export default function TransactionForm() {
 
       // Even split: the odd cents go to the payer, same as handleSplitEvenly
       const payerId = prefilledPayers[0]?.userId;
-      const people = [...(p.people ?? [])].sort(
-        (a, b) => Number(b === payerId) - Number(a === payerId)
-      );
-      const even = total && total > 0 ? splitEvenly(total, people.length) : [];
+      const people = p.people ?? [];
+      const even = evenShares(total ?? 0, people, payerId);
       const byUser = new Map<number, number | undefined>(
         p.shares
           ? p.shares.map((s) => [s.userId, s.amountCents])
-          : people.map((id, i) => [id, even[i]])
+          : people.map((id) => [id, total ? even.get(id) : undefined])
       );
       setShares(
         USERS.map((u) => ({
@@ -377,20 +368,7 @@ export default function TransactionForm() {
     const included = shares.filter((s) => s.included);
     if (included.length === 0) return;
 
-    // Split the magnitude, then re-apply the sign (supports negative "rebate" entries)
-    const splitAmounts = splitEvenly(Math.abs(totalCents), included.length).map((v) =>
-      totalCents < 0 ? -v : v
-    );
-    // Give remainder cent(s) to the first payer instead of first person
-    const payerIdx = included.findIndex((s) => s.userId === primaryPayerId);
-    if (payerIdx > 0) {
-      [splitAmounts[0], splitAmounts[payerIdx]] = [splitAmounts[payerIdx], splitAmounts[0]];
-    }
-    // Pair each amount with its owner BEFORE updating state. Advancing a
-    // counter inside the updater makes it impure, and React invokes updaters
-    // twice under StrictMode — the second pass ran off the end of the array
-    // and wrote "NaN" into every share.
-    const byUser = new Map(included.map((s, i) => [s.userId, splitAmounts[i]]));
+    const byUser = evenShares(totalCents, included.map((s) => s.userId), primaryPayerId);
 
     setShares((prev) =>
       prev.map((s) => {
@@ -444,18 +422,20 @@ export default function TransactionForm() {
     .filter((s) => s.included)
     .reduce((sum, s) => sum + dollarsToCents(s.amount), 0);
   const totalCents = dollarsToCents(totalAmount);
-  const sharesMatch = totalCents !== 0 && sharesSumCents === totalCents;
+  const sharesMatch = totalCents !== 0 && sharesSumCents === totalCents &&
+    shares.every((s) => !s.included || !s.amount.trim() || Number.isFinite(evaluateExpression(s.amount)));
   const isNegative = totalCents < 0;
   const includedCount = shares.filter((s) => s.included).length;
 
   const pretaxTotal = shares
     .filter((s) => s.included)
     .reduce((sum, s) => sum + dollarsToCents(pretaxAmounts[s.userId] || "0"), 0);
-  const canCalculateRestaurant = restaurantMode && totalCents > 0 && pretaxTotal > 0 && includedCount > 0;
+  const canCalculateRestaurant = restaurantMode && totalCents > 0 && pretaxTotal > 0 && includedCount > 0 &&
+    shares.every((s) => !s.included || !pretaxAmounts[s.userId]?.trim() || Number.isFinite(evaluateExpression(pretaxAmounts[s.userId])));
 
   // Multi-payer validation
   const payerUserIds = new Set(payers.map((p) => p.userId));
-  const allPayersSelected = payers.every((p) => p.userId > 0);
+  const allPayersSelected = payers.every((p) => p.userId > 0 && (!isMultiPayer || dollarsToCents(p.amount) !== 0));
   const noDuplicatePayers =
     payerUserIds.size === payers.length || payers.some((p) => p.userId === 0);
   const payersSumCents = isMultiPayer
@@ -463,7 +443,6 @@ export default function TransactionForm() {
     : totalCents;
   const payersMatch = isMultiPayer ? totalCents !== 0 && payersSumCents === totalCents : true;
 
-  const hasOtherThanPayer = shares.some((s) => s.included && !payerUserIds.has(s.userId));
   const canSubmitExpense =
     item.trim() &&
     date &&
@@ -472,8 +451,8 @@ export default function TransactionForm() {
     payersMatch &&
     totalCents !== 0 &&
     includedCount > 0 &&
-    hasOtherThanPayer &&
-    sharesMatch;
+    sharesMatch &&
+    changesBalances(payers, shares, totalCents);
 
   const canSubmitSettlement =
     item.trim() &&
@@ -774,7 +753,7 @@ export default function TransactionForm() {
               <div>
                 <label className="block text-xs text-muted mb-1">Paid by</label>
                 <div className="space-y-2">
-                  {payers.map((p, i) => {
+                  {payers.map((p) => {
                     const selectedByOthers = new Set(
                       payers.filter((o) => o.id !== p.id && o.userId > 0).map((o) => o.userId)
                     );
@@ -1026,7 +1005,11 @@ export default function TransactionForm() {
               </label>
               <select
                 value={fromUserId}
-                onChange={(e) => setFromUserId(Number(e.target.value))}
+                onChange={(e) => {
+                  const id = Number(e.target.value);
+                  setFromUserId(id);
+                  if (id === toUserId) setToUserId(0);
+                }}
                 className={`w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent ${fromUserId === 0 ? "text-muted" : ""}`}
               >
                 <option value={0} disabled>Select...</option>

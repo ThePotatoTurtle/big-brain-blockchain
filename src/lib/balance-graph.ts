@@ -1,8 +1,8 @@
 import { Resvg } from "@resvg/resvg-js";
 import { prisma } from "@/lib/db";
-import { getUserById } from "@/lib/users";
+import { getUserById, getUserColor } from "@/lib/users";
 import { textPath, textWidth } from "@/lib/svg-text";
-import { symlogAxis, symlogT } from "@/lib/chart-scale";
+import { formatCentsTick, symlogAxis, symlogT } from "@/lib/chart-scale";
 
 /* ------------------------------------------------------------------ *
  * Tunables — edit these directly, no config file needed.
@@ -33,10 +33,8 @@ const WIDTH = 920;
 const HEIGHT = 460;
 const PAD_L = 92;
 const PAD_R = 28;
-const PAD_T = 58;
 const PAD_B = 52;
 const PLOT_W = WIDTH - PAD_L - PAD_R;
-const PLOT_H = HEIGHT - PAD_T - PAD_B;
 
 // Matches the site's default (Midnight) theme.
 const BG = "#0F172A";
@@ -47,12 +45,6 @@ const TITLE_TEXT = "#F1F5F9";
 // No font-family constant and no XML escaping helper: every label goes through
 // textPath() as glyph outlines, so nothing user-facing is ever interpolated
 // into markup as text.
-
-/** "$1,250" / "-$50" — axis labels land on whole dollars by construction. */
-function axisLabel(cents: number): string {
-  const sign = cents < 0 ? "-" : "";
-  return `${sign}$${Math.round(Math.abs(cents) / 100).toLocaleString("en-US")}`;
-}
 
 /** "$1,234.56" / "-$12.30" — used for the legend's current balance. */
 function exactLabel(cents: number): string {
@@ -86,7 +78,9 @@ function toDateStr(ts: number): string {
 /** Shift a UTC timestamp by whole months. */
 function shiftMonths(ts: number, months: number): number {
   const d = new Date(ts);
-  d.setUTCMonth(d.getUTCMonth() + months);
+  const day = d.getUTCDate();
+  d.setUTCMonth(d.getUTCMonth() + months + 1, 0);
+  d.setUTCDate(Math.min(day, d.getUTCDate()));
   return d.getTime();
 }
 
@@ -201,7 +195,7 @@ export async function generateBalanceGraphPng(
     return {
       userId: id,
       name: u.name,
-      color: u.color,
+      color: getUserColor(u.id),
       values: [
         carry.get(id) ?? 0,
         ...windowDates.map((d) => byDate.get(d)!.get(id) ?? 0),
@@ -235,9 +229,6 @@ export async function generateBalanceGraphPng(
   const tLo = symlogT(yLo, GRAPH_SYMLOG_CONSTANT_CENTS);
   const tHi = symlogT(yHi, GRAPH_SYMLOG_CONSTANT_CENTS);
   const tSpanY = tHi - tLo || 1;
-  const y = (v: number) =>
-    PAD_T +
-    ((tHi - symlogT(v, GRAPH_SYMLOG_CONSTANT_CENTS)) / tSpanY) * PLOT_H;
 
   // ---- X ticks: evenly spaced in TIME so spacing reflects real duration ----
   const xTickCount = Math.min(GRAPH_MAX_X_TICKS, Math.max(2, timestamps.length));
@@ -268,39 +259,52 @@ export async function generateBalanceGraphPng(
   // Legend (name + current balance), laid out left→right under the title.
   // Advance by measured glyph width so entries can't overlap.
   let lx = PAD_L;
+  let ly = 46;
   for (const s of series) {
     const label = `${s.name}  ${exactLabel(s.values[s.values.length - 1])}`;
+    const advance = 30 + textWidth(label, 12);
+    if (lx + advance > WIDTH - PAD_R) {
+      lx = PAD_L;
+      ly += 18;
+    }
     parts.push(
-      `<circle cx="${lx + 5}" cy="42" r="5" fill="${s.color}"/>`,
-      textPath(label, lx + 16, 46, 12, AXIS_TEXT)
+      `<circle cx="${lx + 5}" cy="${ly - 4}" r="5" fill="${s.color}"/>`,
+      textPath(label, lx + 16, ly, 12, AXIS_TEXT)
     );
-    lx += 30 + textWidth(label, 12);
+    lx += advance;
   }
 
+  const top = ly + 14;
+  const y = (v: number) => top +
+    ((tHi - symlogT(v, GRAPH_SYMLOG_CONSTANT_CENTS)) / tSpanY) * (HEIGHT - PAD_B - top);
+
   // Horizontal grid + Y labels
-  for (const v of yTicks) {
+  const labels: number[] = [];
+  for (const v of [...yTicks].sort((a, b) => Math.abs(a) - Math.abs(b))) {
     const gy = y(v);
+    if (labels.some(label => Math.abs(gy - label) < 14)) continue;
+    labels.push(gy);
     const isZero = v === 0;
     parts.push(
       `<line x1="${PAD_L}" y1="${gy}" x2="${PAD_L + PLOT_W}" y2="${gy}" stroke="${GRID}" stroke-width="${isZero ? 1.5 : 1}"${isZero ? ' stroke-dasharray="6 3"' : ' stroke-dasharray="3 3"'}/>`,
-      textPath(axisLabel(v), PAD_L - 10, gy + 4, 12, AXIS_TEXT, "end")
+      textPath(formatCentsTick(v), PAD_L - 10, gy + 4, 12, AXIS_TEXT, "end")
     );
   }
 
   // X labels
   for (const ts of xTicks) {
-    parts.push(
-      textPath(fmtDate(ts), x(ts), PAD_T + PLOT_H + 22, 12, AXIS_TEXT, "middle")
-    );
+    parts.push(textPath(fmtDate(ts), x(ts), HEIGHT - PAD_B + 22, 12, AXIS_TEXT, "middle"));
   }
 
   // Series lines
   for (const s of series) {
-    const pts = s.values
-      .map((v, i) => `${x(timestamps[i]).toFixed(1)},${y(v).toFixed(1)}`)
-      .join(" ");
+    const path = s.values.map((v, i) => {
+      const px = x(timestamps[i]).toFixed(1);
+      const py = y(v).toFixed(1);
+      return i ? `H${px} V${py}` : `M${px} ${py}`;
+    }).join(" ");
     parts.push(
-      `<polyline points="${pts}" fill="none" stroke="${s.color}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`,
+      `<path d="${path}" fill="none" stroke="${s.color}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`,
       // Emphasise where each line ends
       `<circle cx="${x(endTs).toFixed(1)}" cy="${y(s.values[s.values.length - 1]).toFixed(1)}" r="4" fill="${s.color}"/>`
     );

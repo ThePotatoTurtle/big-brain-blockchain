@@ -29,7 +29,6 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
   const [summary, setSummary] = useState<TripSummary | null>(null);
   const [transactions, setTransactions] = useState<TransactionWithDetails[]>([]);
   const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
   const [loadingMore, setLoadingMore] = useState(false);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
@@ -49,31 +48,42 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
   const [deleteTarget, setDeleteTarget] = useState<TransactionWithDetails | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [undoEntries, setUndoEntries] = useState<DeletedEntry[] | null>(null);
-  const closeUndo = useCallback(() => setUndoEntries(null), []);
+  const closeUndo = useCallback(() => {
+    setUndoEntries((current) => current === undoEntries ? null : current);
+  }, [undoEntries]);
 
   // Edit modals (receipt entries get the item-splitting UI)
   const [editTarget, setEditTarget] = useState<TransactionWithDetails | null>(null);
   const [receiptEditTarget, setReceiptEditTarget] = useState<TransactionWithDetails | null>(null);
 
-  const locked = !!summary?.transferredAt;
+  const [loadError, setLoadError] = useState(false);
+  const [transferred, setTransferred] = useState(false);
+  const locked = transferred || !!summary?.transferredAt;
+  const request = useRef(0);
+  const limit = useRef(PAGE_SIZE);
 
   const refresh = useCallback(async () => {
+    const seq = ++request.current;
+    setLoadingMore(true);
     try {
-      const [sumRes, txRes] = [
-        await fetch(`/api/trips/${trip.slug}/summary`, { cache: "no-store" }),
-        await fetch(`/api/transactions?trip=${trip.slug}&page=1&limit=${PAGE_SIZE}`, {
+      const [sumRes, txRes] = await Promise.all([
+        fetch(`/api/trips/${trip.slug}/summary`, { cache: "no-store" }),
+        fetch(`/api/transactions?trip=${trip.slug}&limit=${limit.current}`, {
           cache: "no-store",
         }),
-      ];
-      if (sumRes.ok) setSummary(await sumRes.json());
-      if (txRes.ok) {
-        const data = await txRes.json();
-        setTransactions(data.transactions);
-        setTotal(data.total);
-        setPage(1);
-      }
+      ]);
+      if (!sumRes.ok || !txRes.ok) throw new Error("Trip refresh failed");
+      const [summary, data] = await Promise.all([sumRes.json(), txRes.json()]);
+      if (seq !== request.current) return;
+      setSummary(summary);
+      setTransactions(data.transactions);
+      setTotal(data.total);
+      setLoadError(false);
     } catch (err) {
+      if (seq === request.current) setLoadError(true);
       console.error("Failed to load trip data:", err);
+    } finally {
+      if (seq === request.current) setLoadingMore(false);
     }
   }, [trip.slug]);
 
@@ -83,30 +93,18 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
 
   const hasMore = transactions.length < total;
 
-  const loadMore = useCallback(async () => {
-    if (loadingMore || !hasMore) return;
-    setLoadingMore(true);
-    try {
-      const nextPage = page + 1;
-      const res = await fetch(
-        `/api/transactions?trip=${trip.slug}&page=${nextPage}&limit=${PAGE_SIZE}`
-      );
-      const data = await res.json();
-      setTransactions((prev) => [...prev, ...data.transactions]);
-      setTotal(data.total);
-      setPage(nextPage);
-    } catch (err) {
-      console.error("Failed to load more:", err);
-    } finally {
-      setLoadingMore(false);
-    }
-  }, [page, loadingMore, hasMore, trip.slug]);
+  // Reload the visible window so a concurrent edit cannot shift a row past the cursor.
+  const loadMore = useCallback(() => {
+    if (loadingMore || !hasMore || loadError) return;
+    limit.current = transactions.length + PAGE_SIZE;
+    void refresh();
+  }, [loadingMore, hasMore, loadError, refresh, transactions.length]);
 
   // Infinite scroll: pull the next page once the sentinel nears the viewport.
   // rootMargin starts the fetch slightly early so it feels seamless.
   useEffect(() => {
     const el = sentinelRef.current;
-    if (!el || !hasMore) return;
+    if (!el || !hasMore || loadError || loadingMore || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries[0].isIntersecting) loadMore();
@@ -115,7 +113,7 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [loadMore, hasMore]);
+  }, [loadMore, hasMore, loadError, loadingMore]);
 
   const confirmDelete = async () => {
     if (!deleteTarget) return;
@@ -132,7 +130,7 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
         return;
       }
       const data = await res.json();
-      setUndoEntries(data.deleted ?? null);
+      setUndoEntries(data.deleted?.length ? data.deleted : null);
       refresh();
     } catch {
       alert("Failed to delete entry");
@@ -166,6 +164,8 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
         const data = await res.json();
         throw new Error(data.error || "Transfer failed");
       }
+      setTransferred(true);
+      setUndoEntries(null);
       setTransferOpen(false);
       setTransferConfirmName("");
       refresh();
@@ -182,8 +182,9 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
     try {
       const rates: Record<string, number> = {};
       for (const fx of fxNeedingRates) {
-        const v = parseFloat(convertRates[fx.currency] ?? "");
-        if (!v || v <= 0) {
+        const input = convertRates[fx.currency]?.trim().replace(",", ".") ?? "";
+        const v = Number(input);
+        if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(input) || !Number.isFinite(v) || v <= 0) {
           setConvertError(`Enter a valid ${fx.currency} rate`);
           setConverting(false);
           return;
@@ -251,7 +252,7 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
         <p className="text-xs text-muted mt-0.5">
           {formatDate(trip.startDate)} – {formatDate(trip.endDate)}
         </p>
-        <div className="flex items-center gap-2 mt-2">
+        <div className="flex flex-wrap items-center gap-2 mt-2">
           {members.map((u) => (
             <span
               key={u.id}
@@ -272,10 +273,10 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
             ))}
           </div>
         )}
-        {locked && (
+        {summary?.transferredAt && (
           <div className="mt-3 text-xs font-medium text-accent bg-accent/10 rounded-lg px-3 py-2">
             🔒 Trip closed — balances were transferred to the main ledger on{" "}
-            {formatDate(summary!.transferredAt!.split("T")[0])}. Read-only.
+            {formatDate(summary.transferredAt.split("T")[0])}. Read-only.
           </div>
         )}
       </div>
@@ -286,7 +287,7 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
           <h2 className="text-sm font-semibold text-muted uppercase tracking-wider">
             Trip Balances
           </h2>
-          {!locked && (
+          {summary && !locked && (
             <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
               <button
                 onClick={() => {
@@ -309,7 +310,8 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
             </div>
           )}
         </div>
-        {!summary && <p className="text-xs text-muted">Loading...</p>}
+        {loadError && <button onClick={refresh} disabled={loadingMore} className="text-sm text-accent">Could not refresh trip. Try again</button>}
+        {!summary && !loadError && <p className="text-xs text-muted">Loading...</p>}
         {summary?.balances.map((b) => {
           const cur = currencyOf(b.currency);
           const anyNonzero = b.users.some((u) => u.balance !== 0);
@@ -357,10 +359,10 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
       </div>
 
       {/* ---- Manual entry ---- */}
-      {!locked && <TripEntryForm trip={trip} locked={locked} onCreated={refresh} />}
+      {summary && !locked && <TripEntryForm trip={trip} locked={locked} onCreated={refresh} />}
 
       {/* ---- Receipt scanner ---- */}
-      {!locked && (
+      {summary && !locked && (
         <div>
           <ReceiptForm trip={trip} onCreated={refresh} />
         </div>
@@ -406,7 +408,7 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
               Object.values(stats[cat]).reduce((s, v) => s + v, 0)
             );
             const grandTotal = catTotals.reduce((s, v) => s + v, 0);
-            const maxCatTotal = Math.max(...catTotals, 1);
+            const maxCatTotal = Math.max(...catTotals.map(Math.abs), 1);
             const perUserTotal = new Map<number, number>();
             for (const cat of cats) {
               for (const [uid, v] of Object.entries(stats[cat])) {
@@ -434,8 +436,8 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
                       </div>
                       <div className="h-2 bg-background rounded-full overflow-hidden">
                         <div
-                          className="h-full bg-accent rounded-full"
-                          style={{ width: `${(catTotals[i] / maxCatTotal) * 100}%` }}
+                          className={catTotals[i] < 0 ? "h-full bg-negative rounded-full" : "h-full bg-accent rounded-full"}
+                          style={{ width: `${(Math.abs(catTotals[i]) / maxCatTotal) * 100}%` }}
                         />
                       </div>
                     </div>
@@ -469,7 +471,7 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
                             const v = stats[cat][u.id] ?? 0;
                             return (
                               <td key={u.id} className="text-right py-1.5 px-2 font-mono">
-                                {v > 0 ? formatMoney(v, cur) : "—"}
+                                {v !== 0 ? formatMoney(v, cur) : "—"}
                               </td>
                             );
                           })}
@@ -500,7 +502,7 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
         <h2 className="text-sm font-semibold text-muted uppercase tracking-wider">
           Trip Transactions
         </h2>
-        {transactions.length === 0 && (
+        {summary && !loadError && transactions.length === 0 && (
           <div className="bg-card rounded-xl p-8 text-center">
             <p className="text-muted text-sm">No entries yet.</p>
           </div>
@@ -517,13 +519,14 @@ export default function TripPage({ trip }: { trip: TripConfig }) {
               }}
               // Conversions can be deleted but not edited (they're a linked pair)
               onEdit={locked || conversion ? undefined : (target) => {
-                if (isReceiptNotes(target.notes)) setReceiptEditTarget(target);
+                if (target.type === "expense" && isReceiptNotes(target.notes)) setReceiptEditTarget(target);
                 else setEditTarget(target);
               }}
             />
           );
         })}
-        {hasMore && (
+        {loadError && summary && <button onClick={refresh} disabled={loadingMore} className="text-sm text-accent">Could not refresh entries. Try again</button>}
+        {hasMore && !loadError && (
           <div ref={sentinelRef} className="py-3 text-center">
             {loadingMore ? (
               <span className="text-sm text-muted">Loading more...</span>

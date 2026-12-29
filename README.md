@@ -26,13 +26,19 @@ Each transaction stores one row per person holding their net position, meaning w
 
 **Charts.** Balance history per person. There's a log scale option, because once someone is a few thousand ahead a linear axis squashes everyone else flat. The time machine under it replays everyone's balance from the first entry, or shows any date you drag it to.
 
-**Stats.** A second page under History: awards, spending by month, who goes out with whom, who fronts the money and what keeps coming up, for all time or one year. The home page also shows what the group was doing this week in past years.
+**Stats.** Under History, pick a year and switch between amounts and expense counts. Pick a month, then a category to see those entries. The chart uses the latest year when All time is selected. Each year also has category awards. When both years are fully labelled, the comparison covers the same calendar dates in each. The home page shows what the group was doing this week in past years.
 
-**Search and statements.** The transactions page can be searched by item or notes and filtered by person, type and date. Tap a name on the home page to see every entry that moved that person's balance, with a running total. Deleting an entry offers an undo for a few seconds. "Download CSV" exports whatever the filters show.
+**Search and statements.** The transactions page can be searched by item or notes and filtered by person, type, category and date. Tap a name on the home page to see every entry that moved that person's balance, with a running total. Deleting an entry offers an undo for a few seconds. "Download CSV" exports whatever the filters show.
 
 **Ask the ledger.** Type a question like "where do we eat the most?" and Claude answers it. Claude only picks what to look up. The adding is done in code and nothing it can call is able to change an entry.
 
-**Discord.** Adds, edits and deletes all post to a webhook. Edits list what changed, and scanned receipts show their items. Anything over $100 also gets a balance chart rendered and attached as an image. On the 1st of each month a "month in review" card for the previous month goes out too, drawn as an image: total spent, biggest expense, biggest spender, balance changes and where everyone stands. On January 1 a "year in review" follows, with spending by month, the most-visited places, trips and a balance chart. Discord shrinks tall images, so the yearly one is posted as several same-size images, one per message, that read as one long card.
+**Categories.** New main-ledger expenses are labelled after saving using the name, notes, receipt details and labelled history. Tap the label to change or clear it. A category-only edit leaves amounts untouched and sends no notification. The full receipt is saved, including unassigned items. Assigned items determine the proportions used to split the bill. Ask the ledger can filter by an exact category or find expenses without one.
+
+Uncategorised expenses count as spending. Currency Exchange and Paybacks affect balances only. Refunds reduce the relevant category. For old entries without saved shares, Stats, Ask and reviews estimate each person's split from the ledger lines. When more money moved than the recorded bill, the amount moved takes precedence for reporting. This leaves the original entry and all balances intact.
+
+For top restaurants, multiple entries for one venue on one day count as one visit. A new venue can be named on its own line in the notes, e.g. `Venue: Example Cafe`. Known names and aliases live in `src/lib/category-stats.ts`. Closed trips keep the original transfer snapshot. The current category breakdown is shown when its currency totals reconcile with the snapshot.
+
+**Discord.** Adds, edits and deletes all post to a webhook. Edits list what changed, and scanned receipts show their items. Anything over $100 also gets a balance chart rendered and attached as an image. On the 1st of each month a "month in review" card for the previous month goes out too, drawn as an image: total spent, where it went, biggest expense, biggest spender, balance changes and where everyone stands. On January 1 a "year in review" follows, with spending by month, the top restaurants, trips and a balance chart. Discord shrinks tall images, so the yearly one is posted as several same-size images, one per message, that read as one long card.
 
 There's also file attachments on entries, a few colour themes, and the whole thing is built mobile first.
 
@@ -93,11 +99,15 @@ Run it after any change to `src/lib/receipt-scan.ts`. The receipt images are gen
 ## Testing Ask the ledger
 
 ```bash
-npm run ask-eval             # 22 questions about a made-up ledger with known answers
+npm run ask-eval             # 25 questions about a made-up ledger with known answers
 npm run ask-eval -- sushi    # just the questions containing "sushi"
 ```
 
 Run it after any change to `src/lib/ask/`. It never touches the database.
+
+## Testing the ledger
+
+`npm test` runs offline checks for entry forms, split calculations, editing, filters, receipt notes, spending, review images and delivery. `npm run test:categories` runs just the category and review checks. `npm run category-eval` and `npm run ask-eval` use the configured model and bill API calls for synthetic cases.
 
 ## Checking and backing up the books
 
@@ -109,11 +119,17 @@ npm run ledger-check    # reads every entry and checks that it balances; changes
 
 ## Previewing review cards
 
-To see a review card without posting it:
+Render local previews without sending anything to Discord.
 
 ```bash
-npm run review-preview -- 2026-11                      # one month, as it would be posted
-npm run review-preview -- 2026 --layout=pages --chart  # a year, as same-size pages
+npm run review-preview -- 2026-11
+npm run review-preview -- 2026-12 2026 --closed
 ```
 
 The images land in `review-previews/`, which is gitignored because they show real numbers. The look that actually gets posted is set by `REVIEW_CARD_STYLE` in `src/lib/discord.ts`.
+
+`--closed` formats the current data as a completed period. The cron routes support `?dryRun=1` for JSON or `?dryRun=1&image=1&part=2` for a specific page. The response header `X-Review-Pages` gives the page count.
+
+From February through December the monthly job runs on the first at 15:00 UTC. On January 1 a single job is scheduled for 07:05 UTC (00:05 in Vancouver). It reads the ledger once, posts December, waits for Discord to acknowledge it, then posts the year. An empty December is skipped. A failed or unconfirmed December blocks the annual post.
+
+Delivery reports a status for each page. Rate limits and server errors retry only the affected page. A failed or unconfirmed page stops the sequence and returns HTTP 502. Check Discord first if the status is `unknown`. To resume, use the original period and the first missing page, e.g. `/api/cron/yearly-review?year=2026&startPage=4`. Explicit year requests send only the annual review. To retry December alone, use `/api/cron/monthly-digest?month=2026-12`. Replaying an entire job can resend pages that already arrived.

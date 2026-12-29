@@ -1,5 +1,6 @@
-import { centsToDisplay } from "@/lib/utils";
+import { centsToDisplay, evaluateExpression } from "@/lib/utils";
 import { USERS } from "@/lib/users";
+import { toMinorUnits } from "@/lib/trips/types";
 
 export interface ParsedReceiptItem {
   description: string;
@@ -9,11 +10,19 @@ export interface ParsedReceiptItem {
   assignedUserIds: number[];
 }
 
-/**
- * Detect whether a notes string came from the receipt scanner.
- */
+/** Blank or malformed prices must not silently count as free items. */
+export function validReceiptPrice(value: string, decimals: number): boolean {
+  return Number.isSafeInteger(Math.round(evaluateExpression(value) * 10 ** decimals));
+}
+
 export function isReceiptNotes(notes: string | null | undefined): boolean {
-  return !!notes && notes.includes("Receipt items:");
+  return !!notes && /^Receipt items:\r?\n\d+\. .*?[$¥].*? — .+$/m.test(notes);
+}
+
+/** Free text saved before the generated receipt. Keep line breaks intact. */
+export function receiptUserNotes(notes: string | null | undefined): string {
+  if (!notes || !isReceiptNotes(notes)) return notes?.trim() ?? "";
+  return notes.slice(0, notes.lastIndexOf("\nReceipt items:") + 1).trim();
 }
 
 /**
@@ -27,15 +36,15 @@ export function parseReceiptNotes(
 ): ParsedReceiptItem[] | null {
   if (!isReceiptNotes(notes)) return null;
 
-  const lines = notes.split("\n");
-  const startIdx = lines.findIndex((l) => l === "Receipt items:");
+  const lines = notes.split(/\r?\n/);
+  const startIdx = lines.lastIndexOf("Receipt items:");
   if (startIdx === -1) return null;
 
   const items: ParsedReceiptItem[] = [];
   // e.g. "1. Sushi Roll (x2) $13.90 — Danny, Timmy"
   // or   "1. Tonkotsu Ramen ¥1,250 — All"
-  const itemRe = /^\d+\. (.+?) [$¥]([\d,.]+) — (.+)$/;
-  const qtyRe = /^(.*?) \(x(\d+)\)$/;
+  const itemRe = /^\d+\. (.*) [$¥]([+\-\d,.\s]*) — (.+)$/;
+  const qtyRe = /^(.*?) \(x(\d+(?:\.\d+)?)\)$/;
 
   for (let i = startIdx + 1; i < lines.length; i++) {
     const line = lines[i];
@@ -45,7 +54,9 @@ export function parseReceiptNotes(
     if (!m) continue;
 
     let description = m[1];
-    const totalPrice = m[2].replace(/,/g, "");
+    const totalMinor = toMinorUnits(m[2], decimals);
+    const factor = Math.pow(10, decimals);
+    const totalPrice = m[2].trim() ? (totalMinor / factor).toFixed(decimals) : "";
     const peopleStr = m[3];
 
     // Extract optional (xN) quantity suffix from description
@@ -53,12 +64,10 @@ export function parseReceiptNotes(
     const qm = qtyRe.exec(description);
     if (qm) {
       description = qm[1];
-      quantity = parseInt(qm[2]) || 1;
+      quantity = Number(qm[2]) || 1;
     }
 
-    const factor = Math.pow(10, decimals);
-    const totalMinor = Math.round(parseFloat(totalPrice) * factor);
-    const unitPrice = quantity > 1
+    const unitPrice = quantity !== 1 && totalPrice
       ? (totalMinor / quantity / factor).toFixed(decimals)
       : totalPrice;
 
@@ -175,7 +184,7 @@ export function formatReceiptNotes(
   const sym = currency?.symbol ?? "$";
   const fmt = (minor: number) =>
     currency
-      ? `${sym}${(Math.abs(minor) / Math.pow(10, currency.decimals)).toLocaleString("en-US", {
+      ? `${minor < 0 ? "-" : ""}${sym}${(Math.abs(minor) / Math.pow(10, currency.decimals)).toLocaleString("en-US", {
           minimumFractionDigits: currency.decimals,
           maximumFractionDigits: currency.decimals,
         })}`
@@ -188,10 +197,18 @@ export function formatReceiptNotes(
 
   lines.push("Receipt items:");
   items.forEach((item, i) => {
-    const qty = item.quantity > 1 ? ` (x${item.quantity})` : "";
+    const description = item.description.replace(/[\r\n]+/g, " ");
+    const qty = item.quantity !== 1 || / \(x[\d.]+\)$/.test(description) ? ` (x${item.quantity})` : "";
+    // Store the amount used for the split, including signed discounts and typed expressions.
+    const decimals = currency?.decimals ?? 2;
+    const price = item.totalPrice.trim()
+      ? (toMinorUnits(item.totalPrice, decimals) / 10 ** decimals).toFixed(decimals)
+      : "";
     const names = item.assignedUserIds.map((id) => USERS.find((u) => u.id === id)?.name ?? "?");
-    const people = names.length === USERS.length ? "All" : names.join(", ");
-    lines.push(`${i + 1}. ${item.description}${qty} ${sym}${item.totalPrice} — ${people}`);
+    // Order can break ties for a leftover cent. Only shorten the canonical order.
+    const all = names.length === USERS.length && names.every((name, i) => name === USERS[i].name);
+    const people = all ? "All" : names.join(", ") || "Unassigned";
+    lines.push(`${i + 1}. ${description}${qty} ${sym}${price} — ${people}`);
   });
 
   lines.push(`Items subtotal: ${fmt(itemsSubtotalCents)}`);

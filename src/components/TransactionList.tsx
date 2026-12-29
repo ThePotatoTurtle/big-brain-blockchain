@@ -5,19 +5,21 @@ import { useRouter } from "next/navigation";
 import type { TransactionWithDetails } from "@/lib/types";
 import TransactionCard from "./TransactionCard";
 import EditReceiptModal from "./EditReceiptModal";
-import { centsToDisplay, dollarsToCents, formatDate, splitEvenly } from "@/lib/utils";
+import { centsToDisplay, dollarsToCents, formatDate, evaluateExpression, evenShares } from "@/lib/utils";
 import { resolveSplit } from "@/lib/entry-split";
-import { requestPrefill } from "@/lib/entry-prefill";
-import { USERS, getUserById } from "@/lib/users";
+import { changesBalances, requestPrefill, settlementMethod } from "@/lib/entry-prefill";
+import { USERS } from "@/lib/users";
 import { isReceiptNotes } from "@/lib/receipt";
 import AmountChips from "./AmountChips";
+import CategorySelect from "./CategorySelect";
 import UndoToast from "./UndoToast";
 import type { DeletedEntry } from "@/lib/restore";
 import TransactionFilterBar from "./TransactionFilterBar";
-import { filtersToQuery, hasActiveFilters, type TransactionFilters } from "@/lib/transaction-filters";
+import { fetchTransactionWindow, filtersToQuery, hasActiveFilters, type TransactionFilters } from "@/lib/transaction-filters";
 
 interface EditFormState {
   type: "expense" | "settlement";
+  category: string; // "" = none; always "" on settlements
   date: string;
   item: string;
   notes: string;
@@ -39,8 +41,9 @@ function initEditForm(t: TransactionWithDetails): EditFormState {
     const toLine = t.lines.find((l) => l.amount < 0);
     return {
       type: "settlement",
+      category: "",
       date: t.date,
-      item: t.item,
+      item: settlementMethod(t),
       notes: t.notes ?? "",
       payers: [{ id: `ep-${editPayerIdCounter++}`, userId: 0, amount: "" }],
       totalAmount: "",
@@ -51,124 +54,26 @@ function initEditForm(t: TransactionWithDetails): EditFormState {
     };
   }
 
-  // Expense with stored payers/shares: use them as-is. Reconstructing from net
-  // lines drops anyone who paid less than their share.
-  if (t.payers?.length && t.shares?.length) {
-    const storedShares = new Map(t.shares.map((s) => [s.userId, s.amountCents]));
-    return {
-      type: "expense",
-      date: t.date,
-      item: t.item,
-      notes: t.notes ?? "",
-      payers: t.payers.map((p) => ({
-        id: `ep-${editPayerIdCounter++}`,
-        userId: p.userId,
-        amount: (p.amountCents / 100).toFixed(2),
-      })),
-      totalAmount: ((t.totalAmountCents ?? t.payers.reduce((s, p) => s + p.amountCents, 0)) / 100).toFixed(2),
-      shares: USERS.map((u) => {
-        const cents = storedShares.get(u.id);
-        return { userId: u.id, included: cents !== undefined, amount: cents !== undefined ? (cents / 100).toFixed(2) : "" };
-      }),
-      fromUserId: 0,
-      toUserId: 0,
-      settlementAmount: "",
-    };
-  }
-
-  // Older expense without stored payers: reconstruct from lines + totalAmountCents
-  const payerLines = t.lines.filter((l) => l.amount > 0);
-  const total = t.totalAmountCents ?? payerLines.reduce((s, l) => s + l.amount, 0);
-
-  // Reconstruct per-person share (what they owe) from lines
-  // net = paid - owed  =>  owed = paid - net
-  // For each user: paid = max(0, lineAmount when positive for payer, 0 otherwise)
-  // But we need to reverse-engineer payers and shares from net lines + total.
-  // Payer amounts: for single payer, the total. For multi, we need the original amounts.
-  // Since we don't store original payer amounts separately, derive from lines:
-  // A payer's paid amount = their net line amount + their share of the expense.
-  // We can't perfectly reconstruct multi-payer splits, but we can use a heuristic:
-  // If there's only one positive line, that's the sole payer for the full total.
-  // If multiple positive lines, each paid their line amount (no share deducted).
-  // This works because computeExpenseLines stores net = paid - owed.
-
-  // Simple approach: treat positive-line users as payers.
-  // For each user, figure out what they owe using: owed = paid - net
-  // But we don't know `paid` independently. We only have `net`.
-  // Best approach: single payer = total, multi-payer = approximate from net + equal share.
-  // Actually: for editing, let's reconstruct shares from the total and the original split.
-  // The shares were: the included users whose amountCents we need.
-  // From the API: shares sum = total. Lines store net = paid - owed.
-  // For a single-payer expense, payer line = total - payerShare, others = -theirShare.
-  // So theirShare = -lineAmount for non-payers, payerShare = total - payerLine.
-
-  let payerEntries: { id: string; userId: number; amount: string }[];
-  const shareEntries = USERS.map((u) => ({ userId: u.id, included: false, amount: "" }));
-
-  if (payerLines.length === 1) {
-    // Single payer
-    const payerId = payerLines[0].userId;
-    payerEntries = [{ id: `ep-${editPayerIdCounter++}`, userId: payerId, amount: (total / 100).toFixed(2) }];
-
-    // Reconstruct shares: for payer, share = total - netLine. For others, share = -netLine.
-    for (const line of t.lines) {
-      const idx = shareEntries.findIndex((s) => s.userId === line.userId);
-      if (idx === -1) continue;
-      let owed: number;
-      if (line.userId === payerId) {
-        owed = total - line.amount;
-      } else {
-        owed = -line.amount;
-      }
-      if (owed > 0) {
-        shareEntries[idx].included = true;
-        shareEntries[idx].amount = (owed / 100).toFixed(2);
-      }
-    }
-  } else {
-    // Multi-payer: each positive line user is a payer
-    // We need to figure out each payer's paid amount and each person's share.
-    // net_i = paid_i - owed_i. We know net_i and sum(paid_i) = total, sum(owed_i) = total.
-    // Without original data, assume equal shares among all participants as starting point.
-    // Actually, for a reasonable edit UX, set each payer's amount to what they paid = net + their_share.
-    // But we don't know their_share. Best effort: show net lines and let user adjust.
-    // Simplest: treat all users with lines as participants sharing equally, payers = positive lines.
-    const allUserIds = new Set(t.lines.map((l) => l.userId));
-    const participantCount = allUserIds.size;
-    const evenShare = Math.floor(total / participantCount);
-
-    payerEntries = payerLines.map((l) => ({
-      id: `ep-${editPayerIdCounter++}`,
-      userId: l.userId,
-      amount: ((l.amount + evenShare) / 100).toFixed(2),
-    }));
-
-    for (const line of t.lines) {
-      const idx = shareEntries.findIndex((s) => s.userId === line.userId);
-      if (idx === -1) continue;
-      // For payers: owed = paid - net = payerAmount - line.amount
-      const payerEntry = payerEntries.find((p) => p.userId === line.userId);
-      let owed: number;
-      if (payerEntry) {
-        owed = dollarsToCents(payerEntry.amount) - line.amount;
-      } else {
-        owed = -line.amount;
-      }
-      if (owed > 0) {
-        shareEntries[idx].included = true;
-        shareEntries[idx].amount = (owed / 100).toFixed(2);
-      }
-    }
-  }
-
+  // Match Stats and Ask, including old bills with multiple payers.
+  const { payers, shares } = resolveSplit(t);
+  const byUser = new Map(shares.map((s) => [s.userId, s.amountCents]));
+  const total = payers.reduce((sum, p) => sum + p.amountCents, 0);
   return {
     type: "expense",
+    category: t.category ?? "",
     date: t.date,
     item: t.item,
     notes: t.notes ?? "",
-    payers: payerEntries,
+    payers: (payers.length ? payers : [{ userId: 0, amountCents: 0 }]).map((p) => ({
+      id: `ep-${editPayerIdCounter++}`,
+      userId: p.userId,
+      amount: (p.amountCents / 100).toFixed(2),
+    })),
     totalAmount: (total / 100).toFixed(2),
-    shares: shareEntries,
+    shares: USERS.map((u) => {
+      const cents = byUser.get(u.id);
+      return { userId: u.id, included: cents !== undefined, amount: cents !== undefined ? (cents / 100).toFixed(2) : "" };
+    }),
     fromUserId: 0,
     toUserId: 0,
     settlementAmount: "",
@@ -179,10 +84,13 @@ export default function TransactionList({
   initialTransactions,
   initialTotal,
   initialFilters = {},
+  initialUncategorised = 0,
 }: {
   initialTransactions: TransactionWithDetails[];
   initialTotal: number;
   initialFilters?: TransactionFilters;
+  /** Expenses without a category, whatever the filters. */
+  initialUncategorised?: number;
 }) {
   const router = useRouter();
   const [transactions, setTransactions] =
@@ -190,6 +98,10 @@ export default function TransactionList({
   const [total, setTotal] = useState(initialTotal);
   const [loading, setLoading] = useState(false);
   const [filters, setFilters] = useState<TransactionFilters>(initialFilters);
+  const [uncategorised, setUncategorised] = useState(initialUncategorised);
+  const activeFilters = useRef(initialFilters);
+  const windowSize = useRef(Math.max(initialTransactions.length, 20));
+  const [loadError, setLoadError] = useState(false);
   const [searching, setSearching] = useState(false);
   // Bumped on every list replacement so a slower, older response is dropped
   const requestSeq = useRef(0);
@@ -197,54 +109,54 @@ export default function TransactionList({
   const [deleteTarget, setDeleteTarget] = useState<TransactionWithDetails | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [undoEntries, setUndoEntries] = useState<DeletedEntry[] | null>(null);
-  const closeUndo = useCallback(() => setUndoEntries(null), []);
+  const closeUndo = useCallback(() => {
+    setUndoEntries((current) => current === undoEntries ? null : current);
+  }, [undoEntries]);
 
   // Edit state — receipt entries get their own modal
   const [editTarget, setEditTarget] = useState<TransactionWithDetails | null>(null);
   const [editForm, setEditForm] = useState<EditFormState | null>(null);
+  const [savedForm, setSavedForm] = useState<EditFormState | null>(null); // as opened
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editError, setEditError] = useState("");
   const [receiptEditTarget, setReceiptEditTarget] = useState<TransactionWithDetails | null>(null);
 
   const hasMore = transactions.length < total;
 
-  const fetchList = useCallback(
-    async (f: TransactionFilters, offset: number, limit: number) => {
-      const qs = filtersToQuery(f);
-      const res = await fetch(`/api/transactions?offset=${offset}&limit=${limit}${qs ? `&${qs}` : ""}`);
-      if (!res.ok) throw new Error("Failed to fetch transactions");
-      return (await res.json()) as { transactions: TransactionWithDetails[]; total: number };
-    },
-    []
-  );
-
   // Replace the list from the top (filter change, or refresh after an edit)
   const reload = useCallback(
-    async (f: TransactionFilters, limit = 20) => {
+    async (quiet = false) => {
       const seq = ++requestSeq.current;
-      setSearching(true);
+      if (!quiet) setSearching(true);
       try {
-        const data = await fetchList(f, 0, limit);
+        const data = await fetchTransactionWindow(activeFilters.current, windowSize.current);
         if (seq !== requestSeq.current) return;
         setTransactions(data.transactions);
         setTotal(data.total);
+        setUncategorised(data.uncategorised);
+        setLoadError(false);
       } catch (err) {
+        if (seq === requestSeq.current) setLoadError(true);
         console.error("Failed to load transactions:", err);
       } finally {
         if (seq === requestSeq.current) setSearching(false);
       }
     },
-    [fetchList]
+    []
   );
 
   const handleFiltersChange = useCallback(
     (next: TransactionFilters) => {
+      ++requestSeq.current;
+      activeFilters.current = next;
+      windowSize.current = 20;
+      setSearching(true);
       setFilters(next);
       // Keep the URL shareable without triggering a server re-render
       const qs = filtersToQuery(next);
       window.history.replaceState(null, "", qs ? `?${qs}` : window.location.pathname);
       if (debounceRef.current) clearTimeout(debounceRef.current);
-      debounceRef.current = setTimeout(() => reload(next), 300);
+      debounceRef.current = setTimeout(() => reload(), 300);
     },
     [reload]
   );
@@ -253,43 +165,88 @@ export default function TransactionList({
     if (debounceRef.current) clearTimeout(debounceRef.current);
   }, []);
 
+  // A background classification may remove a row before the next page is
+  // requested. Reconcile the whole filtered window rather than skipping it.
   const loadMore = useCallback(async () => {
-    if (loading || searching || !hasMore) return;
-    const seq = requestSeq.current;
+    if (loading || searching || loadError || !hasMore) return;
     setLoading(true);
     try {
-      // Offset by what's loaded, so it stays correct after a refresh or delete
-      const data = await fetchList(filters, transactions.length, 20);
-      if (seq !== requestSeq.current) return;
-      setTransactions((prev) => {
-        const seen = new Set(prev.map((t) => t.id));
-        return [...prev, ...data.transactions.filter((t) => !seen.has(t.id))];
-      });
-      setTotal(data.total);
-    } catch (err) {
-      console.error("Failed to load more:", err);
+      windowSize.current = transactions.length + 20;
+      await reload(true);
     } finally {
       setLoading(false);
     }
-  }, [loading, searching, hasMore, fetchList, filters, transactions.length]);
+  }, [loading, searching, loadError, hasMore, reload, transactions.length]);
+
+  // The classifier runs after the save response. Recheck while it may be
+  // working, then stop polling even if genuinely ambiguous items remain.
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === "visible") void reload(true);
+    };
+    window.addEventListener("focus", refresh);
+    const timers = uncategorised > 0
+      ? [3000, 10000, 25000, 50000].map((ms) => setTimeout(refresh, ms))
+      : [];
+    return () => {
+      window.removeEventListener("focus", refresh);
+      timers.forEach(clearTimeout);
+    };
+  }, [uncategorised, reload, editTarget, receiptEditTarget]);
 
   const handleDeleteClick = useCallback((id: number) => {
-    setTransactions((prev) => {
-      const t = prev.find((tx) => tx.id === id);
-      if (t) setDeleteTarget(t);
-      return prev;
-    });
-  }, []);
+    const target = transactions.find((tx) => tx.id === id);
+    if (target) setDeleteTarget(target);
+  }, [transactions]);
 
   const handleEditClick = useCallback((t: TransactionWithDetails) => {
-    if (isReceiptNotes(t.notes)) {
+    if (t.type === "expense" && isReceiptNotes(t.notes)) {
       setReceiptEditTarget(t);
     } else {
       setEditTarget(t);
-      setEditForm(initEditForm(t));
+      const form = initEditForm(t);
+      setEditForm(form);
+      setSavedForm(form);
       setEditError("");
     }
   }, []);
+
+  // Serialise saves per entry. The newest choice stays visible even if a
+  // previous request or an unrelated list refresh is still in flight.
+  const writes = useRef(new Map<number, Promise<void>>());
+  const [pendingLabels, setPendingLabels] = useState(new Map<number, string | null>());
+  const handleCategoryChange = useCallback(
+    async (id: number, category: string | null) => {
+      setPendingLabels((labels) => new Map(labels).set(id, category));
+      const save = async () => {
+        const res = await fetch("/api/transactions", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, category }),
+        });
+        if (!res.ok) throw new Error((await res.json()).error);
+      };
+      const previous = writes.current.get(id) ?? Promise.resolve();
+      const work = previous.then(save, save);
+      writes.current.set(id, work);
+      try {
+        await work;
+      } catch (err) {
+        console.error("Setting the category failed:", err);
+        if (writes.current.get(id) === work) alert("Couldn't save the category");
+      }
+      if (writes.current.get(id) !== work) return;
+      await reload(true);
+      if (writes.current.get(id) !== work) return;
+      writes.current.delete(id);
+      setPendingLabels((labels) => {
+        const next = new Map(labels);
+        next.delete(id);
+        return next;
+      });
+    },
+    [reload]
+  );
 
   // "Add again": the same entry, dated today, waiting in the New Entry form
   const handleRepeatClick = useCallback(
@@ -300,8 +257,7 @@ export default function TransactionList({
         const to = t.lines.find((l) => l.amount < 0);
         requestPrefill({
           type: "settlement",
-          // "Danny paid Andy" is written by the server; it would go stale if the names change
-          item: t.item === `${getUserById(from?.userId ?? 0)?.name} paid ${getUserById(to?.userId ?? 0)?.name}` ? undefined : t.item,
+          item: settlementMethod(t),
           hint,
           fromUserId: from?.userId,
           toUserId: to?.userId,
@@ -332,9 +288,9 @@ export default function TransactionList({
         return;
       }
       const data = await res.json();
-      setUndoEntries(data.deleted ?? null);
+      setUndoEntries(data.deleted?.length ? data.deleted : null);
       setTransactions((prev) => prev.filter((t) => t.id !== deleteTarget.id));
-      setTotal((prev) => prev - 1);
+      await reload(true);
     } catch (err) {
       console.error("Delete failed:", err);
       alert("Failed to delete transaction");
@@ -342,7 +298,15 @@ export default function TransactionList({
       setDeleting(false);
       setDeleteTarget(null);
     }
-  }, [deleteTarget]);
+  }, [deleteTarget, reload]);
+
+  // Saved on its own: rebuilding an old entry's amounts from its ledger lines
+  // isn't always exact, so a new label must not send them back.
+  const onlyCategoryChanged =
+    !!editForm &&
+    !!savedForm &&
+    editForm.category !== savedForm.category &&
+    JSON.stringify({ ...editForm, category: "" }) === JSON.stringify({ ...savedForm, category: "" });
 
   const submitEdit = useCallback(async () => {
     if (!editTarget || !editForm) return;
@@ -352,7 +316,9 @@ export default function TransactionList({
     try {
       let reqBody: Record<string, unknown>;
 
-      if (editForm.type === "expense") {
+      if (onlyCategoryChanged) {
+        reqBody = { id: editTarget.id, category: editForm.category || null };
+      } else if (editForm.type === "expense") {
         const totalCents = dollarsToCents(editForm.totalAmount);
         const isMulti = editForm.payers.length > 1;
         const payersPayload = isMulti
@@ -365,6 +331,7 @@ export default function TransactionList({
         reqBody = {
           id: editTarget.id,
           type: "expense",
+          ...(editForm.category === (editTarget.category ?? "") ? {} : { category: editForm.category || null }),
           date: editForm.date,
           item: editForm.item.trim(),
           notes: editForm.notes.trim() || undefined,
@@ -388,18 +355,16 @@ export default function TransactionList({
       }
 
       const res = await fetch("/api/transactions", {
-        method: "PUT",
+        method: onlyCategoryChanged ? "PATCH" : "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reqBody),
+        body: JSON.stringify(onlyCategoryChanged ? reqBody : { ...reqBody, editVersion: editTarget.editVersion }),
       });
 
       if (!res.ok) {
         const data = await res.json();
         throw new Error(data.error || "Failed to update");
       }
-
-      // Refresh the full list to get updated data from server
-      await reload(filters, Math.max(transactions.length, 20));
+      await reload();
 
       setEditTarget(null);
       setEditForm(null);
@@ -408,12 +373,12 @@ export default function TransactionList({
     } finally {
       setEditSubmitting(false);
     }
-  }, [editTarget, editForm, transactions.length, reload, filters]);
+  }, [editTarget, editForm, onlyCategoryChanged, reload]);
 
   // Intersection observer for infinite scroll
   useEffect(() => {
     const sentinel = document.getElementById("load-more-sentinel");
-    if (!sentinel) return;
+    if (!sentinel || typeof IntersectionObserver === "undefined") return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -434,7 +399,8 @@ export default function TransactionList({
   const editSharesSum = ef
     ? ef.shares.filter((s) => s.included).reduce((sum, s) => sum + dollarsToCents(s.amount), 0)
     : 0;
-  const editSharesMatch = editTotalCents !== 0 && editSharesSum === editTotalCents;
+  const editSharesMatch = editTotalCents !== 0 && editSharesSum === editTotalCents &&
+    ef?.shares.every((s) => !s.included || !s.amount.trim() || Number.isFinite(evaluateExpression(s.amount)));
   const editIsNegative = editTotalCents < 0;
   const editIncludedCount = ef ? ef.shares.filter((s) => s.included).length : 0;
   const editIsMultiPayer = ef ? ef.payers.length > 1 : false;
@@ -442,32 +408,18 @@ export default function TransactionList({
     ? ef.payers.reduce((sum, p) => sum + dollarsToCents(p.amount), 0)
     : editTotalCents;
   const editPayersMatch = editIsMultiPayer ? editTotalCents !== 0 && editPayersSumCents === editTotalCents : true;
-  const editPayerUserIds = new Set(ef?.payers.map((p) => p.userId) ?? []);
-  const editHasOtherThanPayer = ef ? ef.shares.some((s) => s.included && !editPayerUserIds.has(s.userId)) : false;
 
-  const canSubmitEdit = ef
+  const canSubmitEdit = onlyCategoryChanged || (ef
     ? ef.type === "expense"
-      ? ef.item.trim() && ef.date && ef.payers.every((p) => p.userId > 0) && editPayersMatch && editTotalCents !== 0 && editIncludedCount > 0 && editHasOtherThanPayer && editSharesMatch
+      ? ef.item.trim() && ef.date && ef.payers.every((p) => p.userId > 0 && (!editIsMultiPayer || dollarsToCents(p.amount) !== 0)) && editPayersMatch && editTotalCents !== 0 && editIncludedCount > 0 && editSharesMatch &&
+        changesBalances(ef.payers, ef.shares, editTotalCents)
       : ef.item.trim() && ef.date && ef.fromUserId > 0 && ef.toUserId > 0 && dollarsToCents(ef.settlementAmount) > 0 && ef.fromUserId !== ef.toUserId
-    : false;
+    : false);
 
   const handleEditSplitEvenly = () => {
     if (!ef || editTotalCents === 0 || editIncludedCount === 0) return;
-    // Split the magnitude, re-apply sign (supports negative rebate entries)
-    const amounts = splitEvenly(Math.abs(editTotalCents), editIncludedCount).map((v) =>
-      editTotalCents < 0 ? -v : v
-    );
-    const primaryPayerId = ef.payers[0]?.userId ?? 0;
-    const included = ef.shares.filter((s) => s.included);
-    const payerIdx = included.findIndex((s) => s.userId === primaryPayerId);
-    if (payerIdx > 0) {
-      [amounts[0], amounts[payerIdx]] = [amounts[payerIdx], amounts[0]];
-    }
-    // Keyed by user rather than by a counter advanced during the map. This
-    // call passes an object (not an updater), so it wasn't hit by StrictMode's
-    // double-invocation like the other split handlers — keeping the shape
-    // consistent so it stays correct if it's ever converted to updater form.
-    const byUser = new Map(included.map((s, i) => [s.userId, amounts[i]]));
+    const people = ef.shares.filter((s) => s.included).map((s) => s.userId);
+    const byUser = evenShares(editTotalCents, people, ef.payers[0]?.userId);
     setEditForm({
       ...ef,
       shares: ef.shares.map((s) => {
@@ -490,21 +442,33 @@ export default function TransactionList({
           loading={searching}
         />
 
+        {loadError && (
+          <button onClick={() => reload()} className="text-sm text-accent">Couldn’t refresh transactions. Try again</button>
+        )}
+        {uncategorised > 0 && filters.category !== "none" && (
+          <button
+            onClick={() => handleFiltersChange({ category: "none" })}
+            className="block px-1 text-xs text-accent hover:underline"
+          >
+            {uncategorised} uncategorised {uncategorised === 1 ? "expense" : "expenses"} ›
+          </button>
+        )}
+
         {transactions.length === 0 && !searching && (
           <div className="bg-card rounded-xl p-8 text-center">
             <p className="text-muted">
               {filtersActive ? "No transactions match these filters." : "No transactions yet."}
             </p>
-            <p className="text-xs text-muted mt-1">
-              {filtersActive
-                ? "Try a different search or clear the filters."
-                : "Add an expense or settlement from the home page."}
-            </p>
           </div>
         )}
 
         {transactions.map((t) => (
-          <TransactionCard key={t.id} transaction={t} onDelete={handleDeleteClick} onEdit={handleEditClick} onRepeat={handleRepeatClick} />
+          <TransactionCard
+            key={t.id}
+            transaction={pendingLabels.has(t.id) ? { ...t, category: pendingLabels.get(t.id) } : t}
+            onDelete={handleDeleteClick} onEdit={handleEditClick}
+            onRepeat={handleRepeatClick} onCategory={handleCategoryChange}
+          />
         ))}
 
         {hasMore && (
@@ -527,7 +491,7 @@ export default function TransactionList({
         <UndoToast
           key={undoEntries[0].id}
           entries={undoEntries}
-          onRestored={() => reload(filters, Math.max(transactions.length + 1, 20))}
+          onRestored={() => reload()}
           onDone={closeUndo}
         />
       )}
@@ -577,9 +541,7 @@ export default function TransactionList({
           transaction={receiptEditTarget}
           onClose={() => setReceiptEditTarget(null)}
           onSaved={() => {
-            // Reload here rather than use the modal's unfiltered list, so
-            // active filters and the true total are kept
-            reload(filters, Math.max(transactions.length, 20));
+            void reload();
             setReceiptEditTarget(null);
           }}
         />
@@ -597,6 +559,9 @@ export default function TransactionList({
           >
             <h3 className="text-base font-semibold">Edit {ef.type === "settlement" ? "settlement" : "expense"}</h3>
 
+            {ef.type === "expense" && !editTarget.payers?.length && (
+              <p className="text-xs text-muted">Estimated split · Category edits preserve amounts</p>
+            )}
             {/* Date & Item */}
             <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-3">
               <div>
@@ -620,6 +585,13 @@ export default function TransactionList({
                 />
               </div>
             </div>
+
+            {ef.type === "expense" && (
+              <CategorySelect
+                value={ef.category}
+                onChange={(category) => setEditForm({ ...ef, category })}
+              />
+            )}
 
             <div>
               <label className="block text-xs text-muted mb-1">Notes</label>
@@ -726,7 +698,7 @@ export default function TransactionList({
                                   onChange={(e) => {
                                     const updated = ef.payers.map((pp) => pp.id === p.id ? { ...pp, amount: e.target.value } : pp);
                                     const sum = updated.reduce((s, pp) => s + dollarsToCents(pp.amount), 0);
-                                    setEditForm({ ...ef, payers: updated, totalAmount: sum > 0 ? (sum / 100).toFixed(2) : "" });
+                                    setEditForm({ ...ef, payers: updated, totalAmount: sum !== 0 ? (sum / 100).toFixed(2) : "" });
                                   }}
                                   className="w-full bg-background border border-border rounded-lg pl-5 pr-2 py-2 text-sm focus:outline-none focus:border-accent"
                                 />
@@ -838,7 +810,10 @@ export default function TransactionList({
                     <label className="block text-xs text-muted mb-1">From</label>
                     <select
                       value={ef.fromUserId}
-                      onChange={(e) => setEditForm({ ...ef, fromUserId: Number(e.target.value) })}
+                      onChange={(e) => {
+                        const id = Number(e.target.value);
+                        setEditForm({ ...ef, fromUserId: id, toUserId: id === ef.toUserId ? 0 : ef.toUserId });
+                      }}
                       className={`w-full bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent ${ef.fromUserId === 0 ? "text-muted" : ""}`}
                     >
                       <option value={0} disabled>Select...</option>

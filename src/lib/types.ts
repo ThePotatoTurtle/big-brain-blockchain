@@ -30,11 +30,13 @@ export interface TransactionWithDetails {
   lines: TransactionLineDetail[];
   attachments: AttachmentDetail[];
   createdAt: string;
+  /** Opaque version for full edits. Category-only saves are independent. */
+  editVersion?: string;
+  category?: string | null; // main ledger: null until labelled, see lib/categories.ts
   // Trip fields (null/absent for main-ledger entries)
   tripId?: string | null;
   currency?: string; // "CAD" (default) or another trip currency code
   paymentMethod?: string | null;
-  category?: string | null;
   shares?: { userId: number; amountCents: number }[] | null; // gross shares (stats)
   payers?: { userId: number; amountCents: number }[] | null; // original payers
   conversionBatchId?: string | null; // set on paired currency-conversion entries
@@ -64,16 +66,17 @@ export interface BalanceHistoryPoint {
   [userName: string]: number | string;
 }
 
-// Optional trip metadata accepted on create/update requests
-export interface TripEntryFields {
+// Optional metadata accepted on create/update requests
+export interface EntryFields {
   tripId?: string;
   currency?: string;
   paymentMethod?: string;
-  category?: string;
+  /** On an edit, null clears it (main ledger only) and leaving it out keeps it. */
+  category?: string | null;
 }
 
 // API request types
-export interface CreateExpenseRequest extends TripEntryFields {
+export interface CreateExpenseRequest extends EntryFields {
   date: string;
   item: string;
   notes?: string;
@@ -84,7 +87,7 @@ export interface CreateExpenseRequest extends TripEntryFields {
   attachmentUrls?: { fileUrl: string; fileName: string }[];
 }
 
-export interface CreateSettlementRequest extends TripEntryFields {
+export interface CreateSettlementRequest extends EntryFields {
   date: string;
   item: string;
   notes?: string;

@@ -2,6 +2,26 @@ import { splitEvenly } from "@/lib/utils";
 
 export type Split = { userId: number; amountCents: number }[];
 
+/** One reporting rule for the reviews, Stats, and Ask. Never modify ledger
+ * lines. A few old bills recorded less than the amounts actually moved. */
+export function reportedExpense(t: {
+  totalAmountCents: number | null;
+  payersJson: unknown;
+  sharesJson: unknown;
+  lines: { userId: number; amount: number }[];
+}) {
+  const payers = t.payersJson as Split | null;
+  const shares = t.sharesJson as Split | null;
+  const split = resolveSplit({ totalAmountCents: t.totalAmountCents, payers, shares, lines: t.lines });
+  return {
+    ...split,
+    estimated: !payers?.length || !shares?.length,
+    total: split.shares.length
+      ? split.shares.reduce((sum, s) => sum + s.amountCents, 0)
+      : t.totalAmountCents ?? 0,
+  };
+}
+
 /**
  * Who paid what and whose share was what, for any expense. Entries store both
  * nowadays; older ones only have net ledger lines, so there it is worked back
@@ -24,7 +44,7 @@ export function resolveSplit(entry: {
   // A rebate is an expense with every sign flipped: work it out as one, flip back
   const sign = total < 0 ? -1 : 1;
   const lines = entry.lines.map((l) => ({ userId: l.userId, net: l.amount * sign }));
-  const ahead = lines.filter((l) => l.net > 0);
+  const ahead = lines.filter((l) => l.net > 0).sort((a, b) => a.userId - b.userId);
   const behind = lines.filter((l) => l.net < 0);
   const owedByOthers = behind.reduce((sum, l) => sum - l.net, 0);
   const magnitude = Math.max(Math.abs(total), owedByOthers);

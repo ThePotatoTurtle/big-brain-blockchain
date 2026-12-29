@@ -11,37 +11,11 @@ export async function GET() {
       include: {
         lines: true,
       },
-      orderBy: [{ date: "asc" }, { createdAt: "asc" }],
+      orderBy: [{ date: "asc" }, { createdAt: "asc" }, { id: "asc" }],
     });
 
-    // Build running balance per user over time
-    const runningBalances: Record<number, number> = {};
-    for (const u of USERS) {
-      runningBalances[u.id] = 0;
-    }
-
-    // Group transactions by date, compute balance after each date
+    // Emit one point per date, after all transactions that day.
     const historyPoints: BalanceHistoryPoint[] = [];
-    let currentDate = "";
-
-    for (const t of transactions) {
-      const dateStr = t.date.toISOString().split("T")[0];
-
-      // Apply this transaction's lines to running balances
-      for (const line of t.lines) {
-        runningBalances[line.userId] =
-          (runningBalances[line.userId] ?? 0) + line.amount;
-      }
-
-      // If we've moved to a new date, or this is the last transaction of current date
-      if (dateStr !== currentDate) {
-        currentDate = dateStr;
-      }
-
-      // We'll collect all points, then deduplicate to last-per-date below
-    }
-
-    // Re-process: emit one point per date (final state after all transactions that day)
     const balancesByDate = new Map<string, Record<number, number>>();
     const dateRunning: Record<number, number> = {};
     for (const u of USERS) {

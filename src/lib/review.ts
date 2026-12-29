@@ -1,7 +1,10 @@
 import { prisma } from "@/lib/db";
 import { USERS } from "@/lib/users";
-import { GROUP_TIME_ZONE } from "@/lib/utils";
-import { UNCATEGORISED, countsAsSpending } from "@/lib/categories";
+import { groupTimeZone, todayString } from "@/lib/utils";
+import { countsAsSpending } from "@/lib/categories";
+import { reportedExpense } from "@/lib/entry-split";
+import { categoryRows, categorySummary, categoryYear, type SpendingEntry, type CategoryYear, type CategoryRow } from "@/lib/category-stats";
+import { currentTransfers } from "@/lib/trip-categories";
 import type { TripTransferSummary } from "@/lib/types";
 
 /**
@@ -27,9 +30,13 @@ export interface ReviewStats {
   period: ReviewPeriod;
   /** Date of the newest entry in the period, YYYY-MM-DD. */
   lastEntryDate: string;
-  /** Expense totals for the period, leaving out currency exchange, rebates and trip transfers. */
+  /** Expenses in the period, leaving out trip transfers and everything in `notCounted`. */
   spentCents: number;
   expenseCount: number;
+  /** Entries in a category that isn't spending (currency exchange, paybacks). */
+  notCounted: { name: string; amountCents: number; count: number }[];
+  /** Counted expenses that nobody has put in a category yet. */
+  uncategorisedCount: number;
   settlementCount: number;
   settledCents: number;
   biggest: { item: string; amountCents: number; payerIds: number[]; date: string } | null;
@@ -37,14 +44,14 @@ export interface ReviewStats {
   spenders: Split;
   /** How much each person paid up front, biggest first. */
   payers: Split;
-  /** Places that show up more than once, most visits first. */
-  places: { name: string; count: number; amountCents: number }[];
-  /** Spending per calendar month. Filled for yearly periods only. */
-  months: { key: string; label: string; spentCents: number; count: number }[];
-  /** Spending per category, biggest first. */
-  categories: { name: string; amountCents: number; count: number }[];
-  /** False while no expense in the period has a category yet. */
-  categorised: boolean;
+  restaurants: CategoryRow[];
+  categories: CategoryRow[];
+  months: CategoryYear["months"];
+  awards: CategoryYear["awards"];
+  comparison: CategoryYear["comparison"];
+  yearToDate: CategoryRow[];
+  estimatedSplits: number;
+  inProgress: boolean;
   /** Net balance change over the period, non-zero only, biggest move first. */
   changes: Split;
   /** Balances at the end of the period, lowest first. */
@@ -93,7 +100,7 @@ export function yearPeriod(year: number): ReviewPeriod {
 
 function nowParts(now: Date): { year: number; month: number } {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: GROUP_TIME_ZONE,
+    timeZone: groupTimeZone(now),
     year: "numeric",
     month: "2-digit",
   }).formatToParts(now);
@@ -114,17 +121,11 @@ export function previousYear(now = new Date()): number {
   return nowParts(now).year - 1;
 }
 
-/** "Matsuyama Dinner" and "matsuyama" are the same place. */
-export function placeKey(item: string): string {
-  return item
-    .toLowerCase()
-    .replace(/[^a-z0-9& ]+/g, " ")
-    .replace(/\b(dinner|lunch|breakfast|takeout|doordash|online order|restaurant|bar)\b/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+export { placeKey } from "@/lib/category-stats";
 
 export interface ReviewOptions {
+  /** Render a closed period in local previews without changing the clock. */
+  asOf?: Date;
   /**
    * Category per transaction id, used instead of what is stored. Only for
    * previews (trying a labelling before it is written to the database).
@@ -140,14 +141,58 @@ export async function buildReview(
   period: ReviewPeriod,
   options: ReviewOptions = {}
 ): Promise<ReviewStats | null> {
+  return (await buildReviewBatch(period, false, options)).review;
+}
+
+/** December and the whole year close on the same day. Use one ledger read
+ * so a last-minute edit cannot make the two sets of balances disagree. */
+export async function buildReviewBatch(
+  period: ReviewPeriod,
+  includeDecember: boolean,
+  options: ReviewOptions = {},
+) {
+  const today = todayString(options.asOf);
+  const inProgress = iso(period.end) >= today;
+  const through = inProgress ? new Date(today + "T00:00:00Z") : period.end;
   // Everything up to the period end: balances carry in from the first entry ever.
   const all = await prisma.transaction.findMany({
-    where: { status: "confirmed", tripId: null, date: { lte: period.end } },
+    where: { status: "confirmed", tripId: null, date: { lte: through } },
     include: { lines: true },
-    orderBy: [{ date: "asc" }, { createdAt: "asc" }],
+    orderBy: [{ date: "asc" }, { createdAt: "asc" }, { id: "asc" }],
   });
-  const inPeriod = all.filter((t) => t.date >= period.start);
-  if (inPeriod.length === 0) return null;
+  const transfers = await currentTransfers(all.filter(t => t.date >= period.start));
+  const summary = (p: ReviewPeriod) => summariseReview(p, all, transfers, through, inProgress, options.categoryOverride);
+  return {
+    december: includeDecember && period.kind === "year" ? summary(monthPeriod(period.key + "-12")) : null,
+    review: summary(period),
+  };
+}
+
+type ReviewEntry = {
+  id: number;
+  date: Date;
+  item: string;
+  notes: string | null;
+  type: "expense" | "settlement";
+  category: string | null;
+  totalAmountCents: number | null;
+  payersJson: unknown;
+  sharesJson: unknown;
+  transferJson: unknown;
+  lines: { userId: number; amount: number }[];
+};
+
+/** Sorted, confirmed main-ledger rows through the requested day. */
+export function summariseReview(
+  period: ReviewPeriod,
+  all: ReviewEntry[],
+  transfers: Map<string, TripTransferSummary> = new Map(),
+  through = period.end,
+  inProgress = false,
+  categoryOverride?: Map<number, string>,
+): ReviewStats | null {
+  const inPeriod = all.filter(t => t.date >= period.start);
+  if (!inPeriod.length) return null;
 
   const chartStart =
     period.kind === "year"
@@ -199,23 +244,34 @@ export async function buildReview(
   let expenseCount = 0;
   let settlementCount = 0;
   let settledCents = 0;
-  let categorised = false;
+  let estimatedSplits = 0;
+  let uncategorisedCount = 0;
   let biggest: ReviewStats["biggest"] = null;
   const spendByUser = new Map<number, number>();
   const paidByUser = new Map<number, number>();
   const changeByUser = new Map<number, number>();
-  const byCategory = new Map<string, { amountCents: number; count: number }>();
-  const byPlace = new Map<string, { names: Map<string, number>; count: number; amountCents: number }>();
-  const byMonth = new Map<string, { spentCents: number; count: number }>();
+  const spending: SpendingEntry[] = [];
+  const leftOut = new Map<string, { amountCents: number; count: number }>();
   const trips: ReviewStats["trips"] = [];
   const add = (map: Map<number, number>, userId: number, cents: number) =>
     map.set(userId, (map.get(userId) ?? 0) + cents);
 
-  for (const t of inPeriod) {
+  const periodYear = period.start.getUTCFullYear();
+  for (const t of all) {
+    if (t.date < period.start) {
+      // The comparison and quiet-month context use the same spending rules.
+      if (t.date.getUTCFullYear() < periodYear - 1 || t.transferJson || t.type !== "expense") continue;
+      const category = categoryOverride?.get(t.id) ?? t.category;
+      if (countsAsSpending(category)) spending.push({
+        id: t.id, date: iso(t.date), item: t.item, notes: t.notes, category, amountCents: reportedExpense(t).total,
+      });
+      continue;
+    }
     for (const l of t.lines) add(changeByUser, l.userId, l.amount);
 
     if (t.transferJson) {
-      const s = t.transferJson as unknown as TripTransferSummary;
+      const snapshot = t.transferJson as TripTransferSummary;
+      const s = transfers.get(snapshot.tripSlug) ?? snapshot;
       trips.push({
         name: s.tripName,
         startDate: s.startDate,
@@ -238,50 +294,24 @@ export async function buildReview(
       continue;
     }
 
-    expenseCount++;
-    const category = options.categoryOverride?.get(t.id) ?? t.category;
-    if (category) categorised = true;
-    if (!countsAsSpending(category)) continue;
+    const category = categoryOverride?.get(t.id) ?? t.category;
+    const { total, estimated, payers, shares } = reportedExpense(t);
+    if (category && !countsAsSpending(category)) {
+      const out = leftOut.get(category) ?? { amountCents: 0, count: 0 };
+      out.amountCents += Math.abs(total); // shared cashback is a negative entry
+      out.count++;
+      leftOut.set(category, out);
+      continue;
+    }
 
-    const total = t.totalAmountCents ?? 0;
+    expenseCount++;
+    if (!category) uncategorisedCount++;
+    if (estimated) estimatedSplits++;
     spentCents += total;
 
-    const cat = byCategory.get(category ?? UNCATEGORISED) ?? { amountCents: 0, count: 0 };
-    cat.amountCents += total;
-    cat.count++;
-    byCategory.set(category ?? UNCATEGORISED, cat);
-
-    const monthKey = iso(t.date).slice(0, 7);
-    const m = byMonth.get(monthKey) ?? { spentCents: 0, count: 0 };
-    m.spentCents += total;
-    m.count++;
-    byMonth.set(monthKey, m);
-
-    // Who paid, and who it was for. Older entries stored neither, so fall back
-    // to the ledger lines: whoever is owed money paid, and whatever the others
-    // don't owe is taken as the payers' own share.
-    const creditors = t.lines.filter((l) => l.amount > 0);
-    const storedPayers = t.payersJson as Split | null;
-    const storedShares = t.sharesJson as Split | null;
-    const payers: Split =
-      storedPayers ??
-      (creditors.length === 1
-        ? [{ userId: creditors[0].userId, amountCents: total }]
-        : creditors.map((l) => ({ userId: l.userId, amountCents: l.amount })));
+    spending.push({ id: t.id, date: iso(t.date), item: t.item, notes: t.notes, category, amountCents: total });
     for (const p of payers) add(paidByUser, p.userId, p.amountCents);
-    if (storedShares) {
-      for (const s of storedShares) add(spendByUser, s.userId, s.amountCents);
-    } else {
-      let owedByOthers = 0;
-      for (const l of t.lines.filter((l) => l.amount < 0)) {
-        add(spendByUser, l.userId, -l.amount);
-        owedByOthers += -l.amount;
-      }
-      const rest = total - owedByOthers;
-      if (rest > 0 && creditors.length > 0) {
-        for (const l of creditors) add(spendByUser, l.userId, Math.round(rest / creditors.length));
-      }
-    }
+    for (const s of shares) add(spendByUser, s.userId, s.amountCents);
 
     if (total > 0 && (!biggest || total > biggest.amountCents)) {
       biggest = {
@@ -291,39 +321,15 @@ export async function buildReview(
         date: iso(t.date),
       };
     }
-
-    // Until entries have categories every expense is a candidate "place";
-    // afterwards only food counts, so "Gas" never tops the list.
-    const key = placeKey(t.item);
-    if (key && (!category || category === "Food & Restaurants")) {
-      const place = byPlace.get(key) ?? { names: new Map(), count: 0, amountCents: 0 };
-      place.count++;
-      place.amountCents += total;
-      const display = t.item.replace(/\s+(dinner|lunch|takeout|doordash)$/i, "").trim();
-      place.names.set(display, (place.names.get(display) ?? 0) + 1);
-      byPlace.set(key, place);
-    }
   }
 
   const sorted = (map: Map<number, number>): Split =>
     Array.from(map)
-      .filter(([, amountCents]) => amountCents > 0)
       .map(([userId, amountCents]) => ({ userId, amountCents }))
       .sort((a, b) => b.amountCents - a.amountCents);
 
-  const months: ReviewStats["months"] = [];
-  if (period.kind === "year") {
-    for (let i = 0; i < 12; i++) {
-      const d = new Date(Date.UTC(period.start.getUTCFullYear(), i, 1));
-      const key = d.toISOString().slice(0, 7);
-      months.push({
-        key,
-        label: d.toLocaleDateString("en-US", { month: "short", timeZone: "UTC" }),
-        spentCents: byMonth.get(key)?.spentCents ?? 0,
-        count: byMonth.get(key)?.count ?? 0,
-      });
-    }
-  }
+  const year = period.kind === "year" ? categoryYear(spending, periodYear, iso(through)) : null;
+  const { restaurants, categories, awards } = year ?? categorySummary(spending.filter(e => e.date >= iso(period.start)));
 
   return {
     period,
@@ -332,22 +338,19 @@ export async function buildReview(
     expenseCount,
     settlementCount,
     settledCents,
+    notCounted: Array.from(leftOut).map(([name, v]) => ({ name, ...v })),
+    uncategorisedCount,
     biggest,
     spenders: sorted(spendByUser),
     payers: sorted(paidByUser),
-    places: Array.from(byPlace.values())
-      .filter((p) => p.count > 1)
-      .map((p) => ({
-        name: Array.from(p.names).sort((a, b) => b[1] - a[1])[0][0],
-        count: p.count,
-        amountCents: p.amountCents,
-      }))
-      .sort((a, b) => b.count - a.count || b.amountCents - a.amountCents),
-    months,
-    categories: Array.from(byCategory)
-      .map(([name, v]) => ({ name, ...v }))
-      .sort((a, b) => b.amountCents - a.amountCents),
-    categorised,
+    restaurants,
+    categories,
+    awards,
+    months: year?.months ?? [],
+    comparison: year?.comparison ?? null,
+    yearToDate: year ? year.categories : categoryRows(spending.filter(e => e.date.startsWith(periodYear + "-"))),
+    estimatedSplits,
+    inProgress,
     changes: Array.from(changeByUser)
       .filter(([, amountCents]) => amountCents !== 0)
       .map(([userId, amountCents]) => ({ userId, amountCents }))
@@ -365,7 +368,7 @@ export async function buildReview(
     trips,
     // A period still in progress stops at its newest entry, not at a future date
     chart: {
-      dates: [...chartDates, period.end.getTime() > Date.now() ? lastEntryDate : iso(period.end)],
+      dates: [...chartDates, inProgress ? lastEntryDate : iso(period.end)],
       byUser: appendLast(byUser),
     },
   };

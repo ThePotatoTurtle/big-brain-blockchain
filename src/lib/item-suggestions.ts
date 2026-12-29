@@ -23,7 +23,7 @@ export async function getItemSuggestions(): Promise<ItemSuggestion[]> {
       transferJson: true,
       lines: { select: { userId: true, amount: true } },
     },
-    orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+    orderBy: [{ date: "desc" }, { createdAt: "desc" }, { id: "desc" }],
   });
 
   const byName = new Map<string, ItemSuggestion>();

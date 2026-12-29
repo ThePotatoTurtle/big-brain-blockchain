@@ -1,8 +1,8 @@
 "use client";
 
+import { evaluateExpression, evenShares, todayString } from "@/lib/utils";
 import { useState, useEffect } from "react";
 import { USERS } from "@/lib/users";
-import { todayString } from "@/lib/utils";
 import {
   type TripConfig,
   type TripCurrency,
@@ -128,7 +128,7 @@ export default function TripEntryForm({
   const syncTotalFromPayers = (updatedPayers: PayerEntry[]) => {
     const sum = updatedPayers.reduce((s, p) => s + toMinor(p.amount), 0);
     setTotalAmount(
-      sum > 0 ? (sum / Math.pow(10, currency.decimals)).toFixed(currency.decimals) : ""
+      sum !== 0 ? (sum / Math.pow(10, currency.decimals)).toFixed(currency.decimals) : ""
     );
   };
 
@@ -184,23 +184,7 @@ export default function TripEntryForm({
     const included = shares.filter((s) => s.included);
     if (included.length === 0) return;
 
-    // Split the magnitude so index 0 always carries the extra cent, then
-    // re-apply the sign. The swap below hands that extra to the payer — for a
-    // negative entry that's the person rebating.
-    const sign = totalMinor < 0 ? -1 : 1;
-    const mag = Math.abs(totalMinor);
-    const base = Math.floor(mag / included.length);
-    const remainder = mag - base * included.length;
-    const splitAmounts = included.map((_, i) => (base + (i < remainder ? 1 : 0)) * sign);
-    const payerIdx = included.findIndex((s) => s.userId === primaryPayerId);
-    if (payerIdx > 0) {
-      [splitAmounts[0], splitAmounts[payerIdx]] = [splitAmounts[payerIdx], splitAmounts[0]];
-    }
-    // Pair each amount with its owner BEFORE updating state. Advancing a
-    // counter inside the updater makes it impure, and React invokes updaters
-    // twice under StrictMode — the second pass ran off the end of the array
-    // and wrote "NaN" into every share.
-    const byUser = new Map(included.map((s, i) => [s.userId, splitAmounts[i]]));
+    const byUser = evenShares(totalMinor, included.map((s) => s.userId), primaryPayerId);
     setShares((prev) =>
       prev.map((s) => {
         const minor = s.included ? byUser.get(s.userId) : undefined;
@@ -252,7 +236,8 @@ export default function TripEntryForm({
     .filter((s) => s.included)
     .reduce((sum, s) => sum + toMinor(s.amount), 0);
   const totalMinor = toMinor(totalAmount);
-  const sharesMatch = totalMinor !== 0 && sharesSum === totalMinor;
+  const sharesMatch = totalMinor !== 0 && sharesSum === totalMinor &&
+    shares.every((s) => !s.included || !s.amount.trim() || Number.isFinite(evaluateExpression(s.amount)));
   const isNegative = totalMinor < 0;
   const includedCount = shares.filter((s) => s.included).length;
 
@@ -260,9 +245,10 @@ export default function TripEntryForm({
     .filter((s) => s.included)
     .reduce((sum, s) => sum + toMinor(pretaxAmounts[s.userId] || "0"), 0);
   const canCalculateRestaurant =
-    restaurantMode && totalMinor > 0 && pretaxTotal > 0 && includedCount > 0;
+    restaurantMode && totalMinor > 0 && pretaxTotal > 0 && includedCount > 0 &&
+    shares.every((s) => !s.included || !pretaxAmounts[s.userId]?.trim() || Number.isFinite(evaluateExpression(pretaxAmounts[s.userId])));
 
-  const allPayersSelected = payers.every((p) => p.userId > 0);
+  const allPayersSelected = payers.every((p) => p.userId > 0 && (!isMultiPayer || toMinor(p.amount) !== 0));
   const payerUserIds = new Set(payers.map((p) => p.userId));
   const noDuplicatePayers =
     payerUserIds.size === payers.length || payers.some((p) => p.userId === 0);
@@ -331,8 +317,7 @@ export default function TripEntryForm({
       const tripFields = {
         tripId: trip.slug,
         currency: currency.code,
-        paymentMethod: methodValue || undefined,
-        category: type === "expense" ? category : category || undefined,
+        ...(type === "expense" && { category, paymentMethod: methodValue || undefined }),
       };
 
       let body: Record<string, unknown>;
@@ -784,9 +769,11 @@ export default function TripEntryForm({
                           type="text"
                           inputMode="text"
                           value={pretaxAmounts[s.userId] || ""}
-                          onChange={(e) =>
-                            setPretaxAmounts((prev) => ({ ...prev, [s.userId]: e.target.value }))
-                          }
+                          onChange={(e) => {
+                            const amount = e.target.value;
+                            setPretaxAmounts((prev) => ({ ...prev, [s.userId]: amount }));
+                            setShares((prev) => prev.map((row) => ({ ...row, amount: "" })));
+                          }}
                           placeholder="Before tax/tip"
                           className="w-full bg-background border border-border rounded-md pl-5 pr-2 py-1.5 text-xs focus:outline-none focus:border-accent"
                         />
@@ -879,7 +866,11 @@ export default function TripEntryForm({
               <label className="block text-xs text-muted mb-1">From</label>
               <select
                 value={fromUserId}
-                onChange={(e) => setFromUserId(Number(e.target.value))}
+                onChange={(e) => {
+                  const id = Number(e.target.value);
+                  setFromUserId(id);
+                  if (id === toUserId) setToUserId(0);
+                }}
                 className={`${inputCls} ${fromUserId === 0 ? "text-muted" : ""}`}
               >
                 <option value={0} disabled>

@@ -22,9 +22,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const formData = await request.formData();
-  const file = formData.get("file") as File | null;
-  if (!file) {
+  const formData = await request.formData().catch(() => null);
+  const file = formData?.get("file");
+  if (!file || typeof file === "string" || !file.size) {
     return NextResponse.json({ error: "No file provided" }, { status: 400 });
   }
 
@@ -35,9 +35,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const mimeType = file.type || "image/jpeg";
-  if (!mimeType.startsWith("image/")) {
-    return NextResponse.json({ error: "File must be an image" }, { status: 400 });
+  const mimeType = file.type;
+  if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(mimeType)) {
+    return NextResponse.json({ error: "Use a JPEG, PNG, WebP or GIF" }, { status: 400 });
   }
 
   try {

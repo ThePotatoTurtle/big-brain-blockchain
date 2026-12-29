@@ -3,14 +3,19 @@
 import { useState, useEffect, useRef } from "react";
 import { THEMES, THEME_STORAGE_KEY, THEME_TTL_MS } from "@/lib/themes";
 
+function saveTheme(id: string) {
+  document.documentElement.setAttribute("data-theme", id);
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, JSON.stringify({ theme: id, expires: Date.now() + THEME_TTL_MS }));
+  } catch {
+    // Theme changes still work without persistent storage.
+  }
+}
+
 export default function ThemePicker() {
   const [open, setOpen] = useState(false);
   const [current, setCurrent] = useState("midnight");
   const ref = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    setCurrent(document.documentElement.getAttribute("data-theme") || "midnight");
-  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -22,15 +27,7 @@ export default function ThemePicker() {
   }, [open]);
 
   const selectTheme = (id: string) => {
-    document.documentElement.setAttribute("data-theme", id);
-    try {
-      localStorage.setItem(
-        THEME_STORAGE_KEY,
-        JSON.stringify({ theme: id, expires: Date.now() + THEME_TTL_MS })
-      );
-    } catch {
-      // localStorage unavailable (private mode, etc.) — selection just won't persist
-    }
+    saveTheme(id);
     setCurrent(id);
     setOpen(false);
   };
@@ -38,7 +35,11 @@ export default function ThemePicker() {
   return (
     <div ref={ref} className="relative">
       <button
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          setCurrent(document.documentElement.getAttribute("data-theme") || "midnight");
+          setOpen((v) => !v);
+        }}
+        aria-expanded={open}
         aria-label="Choose color theme"
         className="w-9 h-9 flex items-center justify-center rounded-lg text-base leading-none hover:bg-card-hover transition-colors"
       >

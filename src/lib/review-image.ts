@@ -1,8 +1,10 @@
 import { Resvg } from "@resvg/resvg-js";
-import { getUserById } from "@/lib/users";
+import { getUserById, getUserColor } from "@/lib/users";
 import { symlogAxis, symlogT } from "@/lib/chart-scale";
 import { fitText, textPath, textWidth, type Anchor } from "@/lib/svg-text";
 import type { ReviewStats } from "@/lib/review";
+import { categoryColour, comparisonFigures, monthlyAverage, monthPeaks, MONTHS, stackScale } from "@/lib/category-stats";
+import { NOT_SPENDING, UNCATEGORISED } from "@/lib/categories";
 
 /**
  * Draws the "month in review" and "year in review" cards as PNGs.
@@ -24,8 +26,6 @@ export interface ReviewTheme {
   accent: string;
   positive: string;
   negative: string;
-  /** Category bar colours, in order. */
-  palette: string[];
   header: "plain" | "band" | "rule";
   /** Gradient stops for the "band" header. */
   band?: string[];
@@ -47,19 +47,9 @@ export const REVIEW_THEMES = {
     cardStroke: null,
     line: "#334155",
     accent: "#3B82F6",
-    palette: [
-      "#3B82F6",
-      "#10B981",
-      "#F59E0B",
-      "#8B5CF6",
-      "#EC4899",
-      "#06B6D4",
-      "#F97316",
-      "#94A3B8",
-    ],
     header: "plain",
   },
-  /** Blue gradient banner, outlined cards, bars in blues and cyans only. */
+  /** Blue gradient banner and outlined cards. */
   blue: {
     ...SITE,
     bg: "#0F172A",
@@ -67,16 +57,6 @@ export const REVIEW_THEMES = {
     cardStroke: "#334155",
     line: "#334155",
     accent: "#60A5FA",
-    palette: [
-      "#3B82F6",
-      "#22D3EE",
-      "#818CF8",
-      "#38BDF8",
-      "#A78BFA",
-      "#93C5FD",
-      "#67E8F9",
-      "#64748B",
-    ],
     header: "band",
     band: ["#1D4ED8", "#3B82F6", "#06B6D4"],
   },
@@ -88,16 +68,6 @@ export const REVIEW_THEMES = {
     cardStroke: null,
     line: "#334155",
     accent: "#F59E0B",
-    palette: [
-      "#F59E0B",
-      "#FB7185",
-      "#34D399",
-      "#60A5FA",
-      "#C084FC",
-      "#FDBA74",
-      "#2DD4BF",
-      "#94A3B8",
-    ],
     header: "rule",
   },
   /** No cards, just dividers. Violet to pink accent. */
@@ -108,16 +78,6 @@ export const REVIEW_THEMES = {
     cardStroke: null,
     line: "#334155",
     accent: "#A78BFA",
-    palette: [
-      "#A78BFA",
-      "#F472B6",
-      "#38BDF8",
-      "#34D399",
-      "#FBBF24",
-      "#FB923C",
-      "#818CF8",
-      "#94A3B8",
-    ],
     header: "band",
     band: ["#7C3AED", "#DB2777"],
   },
@@ -167,20 +127,6 @@ function tripTotal(currency: string, amount: number): string {
   return `${(amount / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })} ${currency}`;
 }
 
-/** People pick their own colours, and some (black, dark green) vanish on a dark card. */
-function userColor(id: number): string {
-  const hex = getUserById(id)?.color ?? "#94A3B8";
-  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
-  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-  if (luminance >= 0.38) return hex;
-  const lift = luminance < 0.05 ? 0.8 : 0.35;
-  const mix = (v: number) =>
-    Math.round(v + (255 - v) * lift)
-      .toString(16)
-      .padStart(2, "0");
-  return `#${mix(r)}${mix(g)}${mix(b)}`;
-}
-
 /* -------------------------------- blocks -------------------------------- */
 
 /** A block draws itself with its top-left at (x, y) and `w` wide, and reports its height. */
@@ -228,6 +174,8 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
     bold = false,
   ) => textPath(str, x, y, size, fill, anchor, { bold });
   const isYear = s.period.kind === "year";
+  const singleCategory = !isYear && s.expenseCount === 1 && s.spentCents > 0 && s.categories[0]?.name !== UNCATEGORISED
+    ? s.categories[0] : null;
 
   const hero: Block = (x, y, w) => {
     const out = [
@@ -242,23 +190,24 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
       ),
     ];
     const counts = [plural(s.expenseCount, "expense")];
-    if (s.settlementCount > 0)
-      counts.push(plural(s.settlementCount, "settlement"));
-    out.push(text(counts.join("  ·  "), x, y + 82, 16, t.muted));
+    if (singleCategory) counts.unshift(singleCategory.name);
     let h = 90;
     if (s.settlementCount > 0) {
-      out.push(
-        text(`${money(s.settledCents)} settled up`, x, y + h + 16, 15, t.muted),
-      );
-      h += 24;
+      const settled = `${plural(s.settlementCount, "settlement")} · ${money(s.settledCents)}`;
+      if (textWidth([...counts, settled].join("  ·  "), 16) <= w) counts.push(settled);
+      else {
+        out.push(text(settled, x, y + h + 16, 15, t.muted));
+        h += 24;
+      }
     }
+    out.push(text(fitText(counts.join("  ·  "), 16, w), x, y + 82, 16, t.muted));
     for (const trip of s.trips) {
       const totals = trip.totals
         .map((x) => tripTotal(x.currency, x.amount))
         .join(" + ");
       out.push(
         text(
-          fitText(`+ ${totals} on ${trip.name}`, 15, w),
+          fitText(`${trip.name} · ${totals}`, 15, w),
           x,
           y + h + 16,
           15,
@@ -267,115 +216,105 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
       );
       h += 24;
     }
+    if (s.comparison) {
+      const { delta, driver } = s.comparison;
+      const { share, beforeAverage, nowAverage } = comparisonFigures(s.comparison);
+      const year = Number(s.period.key);
+      const prior = `vs ${year - 1}${s.inProgress ? " YTD" : ""}`;
+      const side = textWidth(money(s.spentCents), 54) + textWidth(signed(delta), 21) + 32 <= w;
+      if (side) {
+        out.push(text(prior, x + w, y + 22, 13, t.muted, "end"),
+          text(signed(delta), x + w, y + 50, 21, t.accent, "end", true));
+      } else {
+        out.push(text(`${signed(delta)} ${prior}`, x, y + h + 16, 15, t.accent));
+        h += 24;
+      }
+      const change = [signed(driver.change), share].filter(Boolean).join("  ·  ");
+      const py = y + h;
+      out.push(rect(x, py + 7, w, 1, t.line),
+        rect(x, py + 23, 10, 10, categoryColour(driver.name), 3),
+        text(driver.name, x + 17, py + 33, 15, t.text, "start", true),
+        text(w > 420 ? change : signed(driver.change), x + w, py + 33, 15, t.text, "end"));
+      const avg = (v: number | null) => v === null ? "-" : money(v);
+      const cols = [
+        ["Year", "Expenses", "Avg. bill"],
+        [String(year - 1), String(driver.before.count), avg(beforeAverage)],
+        [String(year), String(driver.now.count), avg(nowAverage)],
+      ];
+      cols.forEach(([label, count, value], i) => {
+        const cy = py + 57 + 20 * i;
+        const colour = i === 2 ? t.text : t.muted;
+        out.push(text(label, x, cy, 13, colour), text(count, x + w * 0.57, cy, 13, colour, "end"),
+          text(value, x + w, cy, 13, colour, "end"));
+      });
+      h += 103;
+    }
     return { svg: out.join(""), h };
   };
 
   const monthBars: Block = (x, y, w, fill) => {
-    const out: string[] = [];
-    const max = Math.max(1, ...s.months.map((m) => m.spentCents));
-    const busiest = s.months.reduce(
-      (a, b) => (b.spentCents > a.spentCents ? b : a),
-      s.months[0],
-    );
-    const STATS_H = 62;
-    const plotH =
-      96 + Math.min(90, Math.max(0, (fill ?? 0) - (34 + 96 + 24 + STATS_H)));
-    const top = y + 34;
-    const gap = 8;
-    const bw = (w - gap * 11) / 12;
-    const fullName = new Date(`${busiest.key}-01T00:00:00Z`).toLocaleDateString(
-      "en-US",
-      {
-        month: "long",
-        timeZone: "UTC",
-      },
-    );
-    out.push(
-      text(`Busiest: ${fullName}`, x, y + 14, 16, t.text, "start", true),
-      text(
-        `${money(busiest.spentCents)} over ${plural(busiest.count, "expense")}`,
-        x + w,
-        y + 14,
-        15,
-        t.muted,
-        "end",
-      ),
-    );
-    s.months.forEach((m, i) => {
-      const bx = x + i * (bw + gap);
-      const bh =
-        m.spentCents > 0 ? Math.max(3, (m.spentCents / max) * plotH) : 0;
-      out.push(rect(bx, top, bw, plotH, t.line, 5, ' opacity="0.35"'));
-      if (bh > 0) {
-        out.push(
-          rect(
-            bx,
-            top + plotH - bh,
-            bw,
-            bh,
-            t.accent,
-            5,
-            m === busiest ? "" : ' opacity="0.45"',
-          ),
-        );
-      }
-      out.push(
-        text(
-          m.label,
-          bx + bw / 2,
-          top + plotH + 18,
-          12,
-          m === busiest ? t.text : t.muted,
-          "middle",
-        ),
-      );
-    });
-    // Three small figures under the bars
-    const active = s.months.filter((m) => m.count > 0);
-    const quietest = active.reduce(
-      (a, b) => (b.spentCents < a.spentCents ? b : a),
-      active[0],
-    );
-    const figures: [string, string][] = [
-      [
-        "Average month",
-        money(Math.round(s.spentCents / Math.max(1, active.length))),
-      ],
-      [
-        "Average expense",
-        money(
-          Math.round(
-            s.spentCents /
-              Math.max(
-                1,
-                active.reduce((a, m) => a + m.count, 0),
-              ),
-          ),
-        ),
-      ],
-      [
-        "Quietest month",
-        quietest ? `${quietest.label}, ${money(quietest.spentCents)}` : "-",
-      ],
+    const { highest, busiest, quietest, active } = monthPeaks(s.months);
+    const average = monthlyAverage(s.spentCents, active);
+    if (!average) return { svg: text("No expenses", x, y + 20, 16, t.muted), h: 40 };
+    const fullName = (m: typeof highest) => MONTHS[Number(m.key.slice(-2)) - 1];
+    const out = [
+      text(`Highest spend · ${fullName(highest)}`, x, y + 15, 16, t.text, "start", true),
+      text(`${plural(highest.count, "expense")} · ${money(highest.spentCents)}`, x + w, y + 15, 15, t.text, "end", true),
+      text(`Most expenses · ${fullName(busiest)}`, x, y + 39, 14, t.muted),
+      text(String(busiest.count), x + w, y + 39, 14, t.muted, "end"),
     ];
-    const fy = top + plotH + 24 + 14;
-    out.push(rect(x, fy, w, 1, t.line));
+    const legend: string[] = [];
+    let left = 0, line = 0;
+    for (const c of s.categories) {
+      const lw = textWidth(c.name, 12) + 30;
+      if (left + lw > w) {
+        line++;
+        left = 0;
+      }
+      legend.push(rect(x + left, 20 * line, 9, 9, categoryColour(c.name), 2),
+        text(c.name, x + left + 14, 20 * line + 9, 12, t.muted));
+      left += lw;
+    }
+    const legendH = (line + 1) * 20;
+    const otherH = 54 + 36 + legendH + 62;
+    const plotH = Math.max(100, (fill ?? 0) - otherH);
+    const { above, span } = stackScale(s.months, "amountCents");
+    const top = y + 54;
+    const zero = top + plotH * above / span;
+    const step = w / 12;
+    const bw = step - 10;
+    s.months.forEach((m, i) => {
+      const bx = x + step * i + 5;
+      out.push(rect(bx, top, bw, plotH, t.line, 4, ' opacity="0.28"'));
+      let pos = zero, neg = zero;
+      // Use the same stacking order each month, independent of monthly rank.
+      for (const { name } of s.categories) {
+        const cents = m.categories.find(c => c.name === name)?.amountCents;
+        if (!cents) continue;
+        const h = Math.abs(cents) * plotH / span;
+        if (cents > 0) pos -= h;
+        out.push(rect(bx, cents > 0 ? pos : neg, bw, h, categoryColour(name)));
+        if (cents < 0) neg += h;
+      }
+      out.push(text(m.label, bx + bw / 2, top + plotH + 17, 12,
+        m === highest ? t.text : t.muted, "middle", m === highest));
+    });
+    out.push(rect(x, zero - 0.5, w, 1, t.muted));
+    let fy = top + plotH + 36;
+    out.push(`<g transform="translate(0 ${fy})">${legend.join("")}</g>`);
+    fy += legendH;
+    out.push(rect(x, fy + 3, w, 1, t.line));
+    const figures = [
+      [average.label, money(average.cents)],
+      ["Average expense", money(Math.round(s.spentCents / s.expenseCount))],
+      ["Lowest spend", `${quietest.label} · ${money(quietest.spentCents)}`],
+    ];
     figures.forEach(([label, value], i) => {
       const fx = x + (w / 3) * i;
-      out.push(
-        text(label.toUpperCase(), fx, fy + 22, 11, t.muted, "start", true),
-        text(
-          fitText(value, 17, w / 3 - 12),
-          fx,
-          fy + 46,
-          17,
-          t.text,
-          "start",
-          true,
-        ),
-      );
+      out.push(text(label.toUpperCase(), fx, fy + 25, 11, t.muted, "start", true),
+        text(fitText(value, 16, w / 3 - 10), fx, fy + 49, 16, t.text, "start", true));
     });
-    return { svg: out.join(""), h: 34 + plotH + 24 + STATS_H };
+    return { svg: out.join(""), h: otherH + plotH };
   };
 
   const tile =
@@ -391,57 +330,31 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
     };
 
   const categoryBars: Block = (x, y, w, fill) => {
-    const MAX_ROWS = compact ? 6 : 8;
-    let rows = s.categories.filter((c) => c.amountCents > 0);
-    if (rows.length > MAX_ROWS) {
-      const rest = rows.slice(MAX_ROWS - 1);
-      rows = [
-        ...rows.slice(0, MAX_ROWS - 1),
-        {
-          name: "Everything else",
-          amountCents: rest.reduce((a, c) => a + c.amountCents, 0),
-          count: rest.reduce((a, c) => a + c.count, 0),
-        },
-      ];
-    }
-    if (rows.length === 0)
-      return {
-        svg: text("Nothing to break down.", x, y + 16, 15, t.muted),
-        h: 24,
-      };
-    const total = rows.reduce((a, c) => a + c.amountCents, 0) || 1;
-    const max = rows[0].amountCents || 1;
+    const rows = s.categories;
+    const pitch = pitchFor(compact ? Math.min(44, 324 / rows.length) : 44, rows.length, fill);
+    const max = Math.max(1, ...rows.map(r => Math.abs(r.amountCents)));
+    const signedBars = rows.some(r => r.amountCents < 0);
+    const percent = !signedBars && s.spentCents > 0;
     const out: string[] = [];
     rows.forEach((c, i) => {
-      const ry = y + i * pitchFor(44, rows.length, fill);
-      const pct = `${Math.round((c.amountCents / total) * 100)}%`;
+      const ry = y + i * pitch;
+      const count = plural(c.count, "expense");
+      const size = w < 465 ? 13 : 15;
+      const amountX = x + w - (percent ? 55 : 0);
+      const countX = amountX - Math.max(105, textWidth(money(c.amountCents), size) + 20);
+      const len = Math.abs(c.amountCents) / max * w / (signedBars ? 2 : 1);
+      const zero = x + (signedBars ? w / 2 : 0);
       out.push(
-        text(fitText(c.name, 15, w - 190), x, ry + 15, 15, t.text),
-        text(pct, x + w, ry + 15, 14, t.muted, "end"),
-        text(
-          money(c.amountCents),
-          x + w - 52,
-          ry + 15,
-          15,
-          t.text,
-          "end",
-          true,
-        ),
-        rect(x, ry + 24, w, 8, t.line, 4, ' opacity="0.5"'),
-        rect(
-          x,
-          ry + 24,
-          Math.max(6, (c.amountCents / max) * w),
-          8,
-          t.palette[i % t.palette.length],
-          4,
-        ),
+        text(fitText(c.name, size, countX - x - textWidth(count, 13) - 12), x, ry + 15, size, t.text),
+        text(count, countX, ry + 15, 13, t.muted, "end"),
+        text(money(c.amountCents), amountX, ry + 15, size, t.text, "end", true),
+        rect(x, ry + 23, w, 7, t.line, 3.5, ' opacity="0.5"'),
+        rect(c.amountCents < 0 ? zero - len : zero, ry + 23, len, 7, categoryColour(c.name), 3.5),
       );
+      if (percent) out.push(text(`${Math.round(c.amountCents * 100 / s.spentCents)}%`, x + w, ry + 15, 14, t.muted, "end"));
+      if (signedBars) out.push(rect(zero, ry + 21, 1, 11, t.muted));
     });
-    return {
-      svg: out.join(""),
-      h: rows.length * pitchFor(44, rows.length, fill) - 8,
-    };
+    return { svg: out.join(""), h: rows.length * pitch - 5 };
   };
 
   const NAME_COL = 86;
@@ -456,22 +369,25 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
           svg: text("Nothing recorded.", x, y + 16, 15, t.muted),
           h: 24,
         };
-      const max = rows[0].amountCents || 1;
+      const max = Math.max(...rows.map(r => Math.abs(r.amountCents)), 1);
+      const hasCredits = rows.some(r => r.amountCents < 0);
       const amountCol = 104;
       const barW = w - NAME_COL - amountCol;
+      const scale = barW / (hasCredits ? 2 : 1) / max;
+      const zero = x + NAME_COL + (hasCredits ? barW / 2 : 0);
       const out: string[] = [];
       rows.forEach((r, i) => {
         const ry = y + i * pitch;
         out.push(
-          `<circle cx="${x + 6}" cy="${ry + 11}" r="5" fill="${userColor(r.userId)}"/>`,
+          `<circle cx="${x + 6}" cy="${ry + 11}" r="5" fill="${getUserColor(r.userId)}"/>`,
           text(userName(r.userId), x + 18, ry + 16, 15, t.text),
           rect(x + NAME_COL, ry + 5, barW, 12, t.line, 6, ' opacity="0.5"'),
           rect(
-            x + NAME_COL,
+            zero + Math.min(0, r.amountCents * scale),
             ry + 5,
-            Math.max(6, (r.amountCents / max) * barW),
+            Math.abs(r.amountCents * scale),
             12,
-            userColor(r.userId),
+            getUserColor(r.userId),
             6,
           ),
           text(money(r.amountCents), x + w, ry + 16, 15, t.text, "end"),
@@ -515,7 +431,7 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
               ? t.positive
               : t.muted;
         out.push(
-          `<circle cx="${x + 6}" cy="${ry + 11}" r="5" fill="${userColor(r.userId)}"/>`,
+          `<circle cx="${x + 6}" cy="${ry + 11}" r="5" fill="${getUserColor(r.userId)}"/>`,
           text(userName(r.userId), x + 18, ry + 16, 15, t.text),
           rect(
             r.amountCents < 0 ? zero - len : zero,
@@ -531,17 +447,17 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
       return { svg: out.join(""), h: rows.length * pitch - 8 };
     };
 
-  const places: Block = (x, y, w, fill) => {
-    const rows = s.places.slice(0, 5);
+  const restaurants: Block = (x, y, w, fill) => {
+    const rows = s.restaurants.slice(0, 5);
     if (rows.length === 0)
       return {
-        svg: text("No place visited twice.", x, y + 16, 15, t.muted),
+        svg: text("No named restaurants this time.", x, y + 16, 15, t.muted),
         h: 24,
       };
     const out: string[] = [];
     rows.forEach((p, i) => {
       const ry = y + i * pitchFor(32, rows.length, fill);
-      const right = `${p.count} visits  ·  ${money(p.amountCents)}`;
+      const right = `${plural(p.count, "visit")}  ·  ${money(p.amountCents)}`;
       out.push(
         text(String(i + 1), x, ry + 16, 15, t.accent, "start", true),
         text(
@@ -599,7 +515,7 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
           .map((c) => `${c.name} ${wholeDollars(c.amountCents)}`)
           .join("  ·  ");
         out.push(
-          text(fitText(`Mostly: ${cats}`, 14, w), x, ry + 66, 14, t.muted),
+          text(fitText(cats, 14, w), x, ry + 66, 14, t.muted),
         );
       }
     });
@@ -630,7 +546,7 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
         ly += 22;
       }
       out.push(
-        `<circle cx="${lx + 5}" cy="${ly - 4}" r="5" fill="${userColor(id)}"/>`,
+        `<circle cx="${lx + 5}" cy="${ly - 4}" r="5" fill="${getUserColor(id)}"/>`,
         text(label, lx + 16, ly, 13, t.muted),
       );
       lx += lw;
@@ -659,11 +575,23 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
     const py = (v: number) =>
       top + ((tHi - symlogT(v, C)) / (tHi - tLo || 1)) * plotH;
 
+    // Near zero the lines can sit closer together than their labels are tall.
+    // Zero and the larger amounts keep theirs.
+    const labelled: number[] = [];
+    for (const v of [...ticks].sort(
+      (a, b) => Number(b === 0) - Number(a === 0) || Math.abs(b) - Math.abs(a),
+    )) {
+      if (labelled.every((other) => Math.abs(py(other) - py(v)) >= 13))
+        labelled.push(v);
+    }
     for (const v of ticks) {
       out.push(
         `<line x1="${x + padL}" y1="${py(v)}" x2="${x + padL + plotW}" y2="${py(v)}" stroke="${t.line}" stroke-width="${v === 0 ? 1.5 : 1}" stroke-dasharray="${v === 0 ? "6 3" : "3 3"}"/>`,
-        text(wholeDollars(v), x + padL - 10, py(v) + 4, 12, t.muted, "end"),
       );
+      if (labelled.includes(v))
+        out.push(
+          text(wholeDollars(v), x + padL - 10, py(v) + 4, 12, t.muted, "end"),
+        );
     }
     // A label at each month start that falls inside the window
     const cursor = new Date(t0);
@@ -694,8 +622,8 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
         d += ` H ${px(ts[i]).toFixed(1)} V ${py(values[i]).toFixed(1)}`;
       }
       out.push(
-        `<path d="${d}" fill="none" stroke="${userColor(id)}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`,
-        `<circle cx="${px(ts[ts.length - 1]).toFixed(1)}" cy="${py(values[values.length - 1]).toFixed(1)}" r="4" fill="${userColor(id)}"/>`,
+        `<path d="${d}" fill="none" stroke="${getUserColor(id)}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>`,
+        `<circle cx="${px(ts[ts.length - 1]).toFixed(1)}" cy="${py(values[values.length - 1]).toFixed(1)}" r="4" fill="${getUserColor(id)}"/>`,
       );
     }
     return { svg: out.join(""), h: top + plotH + 26 - y };
@@ -704,46 +632,96 @@ function blocks(t: ReviewTheme, s: ReviewStats, compact: boolean) {
   const biggestTile = s.biggest
     ? tile(money(s.biggest.amountCents), [
         s.biggest.item,
-        `${shortDate(s.biggest.date)}, paid by ${s.biggest.payerIds.map(userName).join(" & ")}`,
+        `${shortDate(s.biggest.date)} · Paid by ${s.biggest.payerIds.map(userName).join(" & ")}`,
       ])
-    : tile("-", ["No expenses"]);
-  const personTile = (
-    row: { userId: number; amountCents: number } | undefined,
-    note: string,
-  ) =>
-    row
-      ? tile(
-          userName(row.userId),
-          [money(row.amountCents), note],
-          userColor(row.userId),
-        )
-      : tile("-", [note]);
+    : tile("-", [s.expenseCount ? "No positive expenses" : "No expenses"]);
+  const personTile = (row: ReviewStats["spenders"][number] | undefined) =>
+    row ? tile(userName(row.userId), [money(row.amountCents)], getUserColor(row.userId)) : tile("-", []);
   const swing = s.swings[0];
   const swingTile = swing
     ? tile(
         userName(swing.userId),
-        [
-          `${signed(swing.lowCents)} to ${signed(swing.highCents)}`,
-          "lowest to highest balance",
-        ],
-        userColor(swing.userId),
+        [`${signed(swing.lowCents)} to ${signed(swing.highCents)}`],
+        getUserColor(swing.userId),
       )
     : tile("-", ["No balance moved"]);
 
+  const spenderTile = personTile(s.spenders.find(p => p.amountCents > 0));
+  const payerTile = personTile(s.payers.find(p => p.amountCents > 0));
+
+  // Keep the four personal highlights together with the category awards
+  // on a single landscape page, however many categories earned an award.
+  const highlights: Block = (x, y, w, fill) => {
+    const out: string[] = [];
+    const cells: [string, Block][] = [
+      ["Biggest expense", biggestTile], ["Biggest spender", spenderTile],
+      ["Fronted the most", payerTile], ["Biggest balance swing", swingTile],
+    ];
+    const step = Math.max(100, ((fill ?? 0) - (s.awards.length ? 32 + s.awards.length * 25 : 0)) / 2);
+    cells.forEach(([label, block], i) => {
+      const px = x + (i % 2) * (w / 2 + 10);
+      const py = y + Math.floor(i / 2) * step;
+      out.push(text(label.toUpperCase(), px, py + 11, 11, t.muted, "start", true),
+        block(px, py + 17, w / 2 - 16).svg);
+    });
+    let py = y + step * 2;
+    if (s.awards.length) {
+      out.push(rect(x, py, w, 1, t.line),
+        text("CATEGORY AWARDS", x, py + 23, 12, t.muted, "start", true));
+      py += 32;
+      for (const award of s.awards) {
+        const col = 202;
+        out.push(rect(x, py + 6, 8, 8, categoryColour(award.category), 2),
+          text(award.title, x + 16, py + 15, 14, t.text),
+          text(fitText(award.item, 14, w - col - 104), x + col, py + 15, 14, t.muted),
+          text(money(award.amountCents), x + w, py + 15, 14, t.text, "end", true));
+        py += 25;
+      }
+    }
+    return { svg: out.join(""), h: py - y };
+  };
+
+  const yearToDate: Block = (x, y, w) => {
+    const row = s.yearToDate.find(c => c.name === singleCategory?.name)!;
+    const label = `${row.name} · ${s.period.key.slice(0, 4)}`;
+    return {
+      svg: [
+        rect(x, y + 6, 10, 10, categoryColour(row.name), 3),
+        text(fitText(label, 15, w - 20), x + 20, y + 16, 15, t.text),
+        text(money(row.amountCents), x, y + 52, 26, t.text, "start", true),
+        text(plural(row.count, "expense"), x + w, y + 50, 15, t.muted, "end"),
+      ].join(""), h: 60,
+    };
+  };
+  const quietDetails: Block = (x, y, w, fill) => {
+    const heading = yearToDate(x, y, w);
+    const changes = diverging(s.changes)(x, y + 118, w, fill && fill - 118);
+    return {
+      svg: heading.svg + rect(x, y + 73, w, 1, t.line) +
+        text("BALANCE CHANGES", x, y + 102, 12, t.muted, "start", true) + changes.svg,
+      h: 118 + changes.h,
+    };
+  };
+  const oneBill = singleCategory && s.biggest && s.spenders.length === 1;
   return {
+    highlights,
+    yearToDate,
+    quietDetails,
+    singleCategory,
+    oneBill,
+    purchase: s.biggest ? tile(s.biggest.item, [`${shortDate(s.biggest.date)} · Paid by ${s.biggest.payerIds.map(userName).join(" & ")}`]) : biggestTile,
+    beneficiary: personTile(s.spenders[0]),
     isYear,
     hero,
     monthBars,
     categoryBars,
     peopleBars,
     diverging,
-    places,
+    restaurants,
     trips,
     chart,
     biggestTile,
-    spenderTile: personTile(s.spenders[0], "their share of everything"),
-    payerTile: personTile(s.payers[0], "paid up front"),
-    swingTile,
+    spenderTile,
   };
 }
 
@@ -756,7 +734,7 @@ function rowsFor(
 ): Cell[][] {
   const b = blocks(t, s, compact);
   const rows: Cell[][] = [];
-  const breakdown: Cell = s.categorised
+  const breakdown: Cell = s.expenseCount > 0
     ? { title: "Where it went", flex: 1.15, block: b.categoryBars }
     : { title: "Who paid up front", flex: 1.15, block: b.peopleBars(s.payers) };
 
@@ -765,12 +743,7 @@ function rowsFor(
       { title: "Total spent", flex: 1, block: b.hero },
       { title: "Spending by month", flex: 1.5, block: b.monthBars },
     ]);
-    rows.push([
-      { title: "Biggest expense", tile: true, block: b.biggestTile },
-      { title: "Biggest spender", tile: true, block: b.spenderTile },
-      { title: "Fronted the most", tile: true, block: b.payerTile },
-      { title: "Biggest balance swing", tile: true, block: b.swingTile },
-    ]);
+    rows.push([{ block: b.highlights }]);
     rows.push([
       breakdown,
       { title: "Who spent what", flex: 1, block: b.peopleBars(s.spenders) },
@@ -781,9 +754,20 @@ function rowsFor(
         flex: 1.15,
         block: b.diverging(s.balances),
       },
-      { title: "Most-visited places", flex: 1, block: b.places },
+      { title: "Top restaurants", flex: 1, block: b.restaurants },
     ]);
     if (s.trips.length > 0) rows.push([{ title: "Trips", block: b.trips }]);
+  } else if (b.oneBill) {
+    rows.push([
+      { title: "Total spent", flex: 1.2, block: b.hero },
+      { title: "Purchase", tile: true, block: b.purchase },
+      { title: "Spent by", tile: true, block: b.beneficiary },
+    ]);
+    rows.push([
+      { title: "Balances at month end", flex: 1.15, block: b.diverging(s.balances) },
+      { title: "Year to date", block: b.quietDetails },
+    ]);
+    if (s.trips.length > 0) rows.push([{ title: "Trips closed", block: b.trips }]);
   } else {
     rows.push([
       { title: "Total spent", flex: 1.2, block: b.hero },
@@ -791,7 +775,7 @@ function rowsFor(
       { title: "Biggest spender", tile: true, block: b.spenderTile },
     ]);
     rows.push([
-      breakdown,
+      b.singleCategory ? { title: "Year to date", flex: 1.15, block: b.yearToDate } : breakdown,
       { title: "Balance changes", flex: 1, block: b.diverging(s.changes) },
     ]);
     rows.push([
@@ -836,22 +820,28 @@ interface Strip {
 
 /**
  * Cut `heights` into `count` consecutive groups so the tallest group is as
- * short as possible. Returns the index each group starts at.
+ * short as possible, and the rest as equal as possible. Returns the index each
+ * group starts at.
  */
 function splitEvenly(heights: number[], count: number): number[] {
   const n = heights.length;
   const groups = Math.max(1, Math.min(count, n));
   let best: number[] = [0];
   let bestTallest = Infinity;
+  let bestSpread = Infinity;
   const tryCuts = (starts: number[]) => {
     if (starts.length === groups) {
-      const tallest = Math.max(
-        ...starts.map((s, i) =>
-          heights.slice(s, starts[i + 1] ?? n).reduce((a, b) => a + b, 0),
-        ),
+      const sums = starts.map((s, i) =>
+        heights.slice(s, starts[i + 1] ?? n).reduce((a, b) => a + b, 0),
       );
-      if (tallest < bestTallest) {
+      const tallest = Math.max(...sums);
+      const spread = sums.reduce((a, b) => a + b * b, 0);
+      if (
+        tallest < bestTallest ||
+        (tallest === bestTallest && spread < bestSpread)
+      ) {
         bestTallest = tallest;
+        bestSpread = spread;
         best = starts;
       }
       return;
@@ -866,6 +856,25 @@ function splitEvenly(heights: number[], count: number): number[] {
   };
   tryCuts([0]);
   return best;
+}
+
+/** What the total covers and what was left out of it, wrapped to `width`. */
+function footnotes(s: ReviewStats, size: number, width: number): string[] {
+  const excluded = NOT_SPENDING.map(name => {
+    const row = s.notCounted.find(c => c.name === name);
+    return row ? `${name.toLowerCase()} (${money(row.amountCents)})` : name.toLowerCase();
+  });
+  const labels = [`Excludes trips, ${excluded.join(" and ")}`];
+  if (s.estimatedSplits) labels.push(`${s.estimatedSplits} estimated ${s.estimatedSplits === 1 ? "split" : "splits"}`);
+  if (s.uncategorisedCount) labels.push(`${s.uncategorisedCount} uncategorised`);
+  const lines: string[] = [];
+  for (const label of labels) {
+    const last = lines.length - 1;
+    const joined = `${lines[last]}  ·  ${label}`;
+    if (last >= 0 && textWidth(joined, size) <= width) lines[last] = joined;
+    else lines.push(label);
+  }
+  return lines;
 }
 
 /**
@@ -889,7 +898,7 @@ export function renderReviewSvgs(
 
   // ---- header ----
   const p = stats.period;
-  const inProgress = p.end.getTime() > Date.now();
+  const inProgress = stats.inProgress;
   const startIso = p.start.toISOString().split("T")[0];
   const endIso = inProgress
     ? stats.lastEntryDate
@@ -1002,16 +1011,26 @@ export function renderReviewSvgs(
   });
 
   const headStrip: Strip = { h: headH, draw: () => head.join("") };
+  const footSize = pages ? 11 : 12;
+  const footLines = footnotes(stats, footSize, inner);
+  const FOOT_LINE = 16;
+  /** Extra height the footnote takes when it runs onto more lines. */
+  const footExtra = (footLines.length - 1) * FOOT_LINE;
+  /** Drawn with its last line at y. */
   const footnote = (y: number) =>
-    textPath(
-      "Main ledger only. Currency exchange, rebates and trip spending are not in the total.",
-      M,
-      y,
-      pages ? 11 : 12,
-      t.muted,
-      "start",
-      { opacity: 0.8 },
-    );
+    footLines
+      .map((line, i) =>
+        textPath(
+          line,
+          M,
+          y - footExtra + i * FOOT_LINE,
+          footSize,
+          t.muted,
+          "start",
+          { opacity: 0.8 },
+        ),
+      )
+      .join("");
   const wrap = (H: number, body: string[]) =>
     [
       `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`,
@@ -1027,32 +1046,32 @@ export function renderReviewSvgs(
     // its width gets shrunk, and two images of different shapes come out at
     // different widths. Same-size landscape pages all display at one width.
     const EDGE = GAP / 2;
-    const LIMIT = 400 - EDGE * 2;
-    const groups: Strip[][] = [];
-    let used = 0;
-    for (const strip of all) {
-      const current = groups[groups.length - 1];
-      if (current && used + GAP + strip.h <= LIMIT) {
-        current.push(strip);
-        used += GAP + strip.h;
+    const heightOf = (g: Strip[]) =>
+      g.reduce((a, x) => a + x.h, 0) + GAP * (g.length - 1);
+    // The header always shares its page with the first card
+    const blocks = [all.slice(0, 2), ...all.slice(2).map((x) => [x])];
+    // Every page ends up as tall as the tallest card anyway
+    const LIMIT = Math.max(412 - EDGE * 2, ...blocks.map(heightOf));
+    let pageCount = 0;
+    let used = Infinity;
+    for (const block of blocks) {
+      if (used + GAP + heightOf(block) <= LIMIT) {
+        used += GAP + heightOf(block);
       } else {
-        groups.push([strip]);
-        used = strip.h;
+        pageCount++;
+        used = heightOf(block);
       }
     }
     // Greedy packing found how few pages are needed; now share the strips out
     // evenly over that many so no page is left half empty.
     const starts = splitEvenly(
-      all.map((x) => x.h + GAP),
-      groups.length,
+      blocks.map((b) => heightOf(b) + GAP),
+      pageCount,
     );
-    const even = starts.map((start, i) =>
-      all.slice(start, starts[i + 1] ?? all.length),
+    const groups = starts.map((start, i) =>
+      blocks.slice(start, starts[i + 1] ?? blocks.length).flat(),
     );
-    groups.splice(0, groups.length, ...even);
-    const heightOf = (g: Strip[]) =>
-      g.reduce((a, x) => a + x.h, 0) + GAP * (g.length - 1);
-    const FOOT = 18;
+    const FOOT = 18 + footExtra;
     const contentH = Math.max(
       ...groups.map(
         (g, i) => heightOf(g) + (i === groups.length - 1 ? FOOT : 0),
@@ -1095,8 +1114,8 @@ export function renderReviewSvgs(
     }
     let H = y - GAP + (last ? 0 : GAP);
     if (last) {
-      body.push(footnote(y + 10));
-      H = y + 10 + M - 8;
+      body.push(footnote(y + 10 + footExtra));
+      H = y + 10 + footExtra + M - 8;
     }
     return wrap(H, body);
   });

@@ -1,4 +1,4 @@
-import { splitEvenly } from "@/lib/utils";
+import { evenShares } from "@/lib/utils";
 
 export interface Transfer {
   fromUserId: number;
@@ -75,15 +75,11 @@ export function balancesAfter(
   payerId: number,
   billCents: number
 ): Map<number, number> {
-  // The payer goes first, so the odd cents land on them as in the entry form
-  const order = [...present].sort(
-    (a, b) => Number(b.userId === payerId) - Number(a.userId === payerId)
-  );
-  const shares = splitEvenly(billCents, order.length);
+  const shares = evenShares(billCents, present.map((b) => b.userId), payerId);
   return new Map(
-    order.map((b, i) => [
+    present.map((b) => [
       b.userId,
-      b.balanceCents - shares[i] + (b.userId === payerId ? billCents : 0),
+      b.balanceCents - shares.get(b.userId)! + (b.userId === payerId ? billCents : 0),
     ])
   );
 }
