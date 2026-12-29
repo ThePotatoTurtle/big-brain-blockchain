@@ -34,6 +34,8 @@ Each transaction stores one row per person holding their net position, meaning w
 
 **Categories.** New main-ledger expenses are labelled after saving using the name, notes, receipt details and labelled history. Tap the label to change or clear it. A category-only edit leaves amounts untouched and sends no notification. The full receipt is saved, including unassigned items. Assigned items determine the proportions used to split the bill. Ask the ledger can filter by an exact category or find expenses without one.
 
+New expenses and full edits are confirmed before Discord delivery. Discord waits for automatic labelling when needed, shows the saved category alongside the trip name when applicable, and omits empty labels. Expense emails run independently after saving.
+
 Uncategorised expenses count as spending. Currency Exchange and Paybacks affect balances only. Refunds reduce the relevant category. For old entries without saved shares, Stats, Ask and reviews estimate each person's split from the ledger lines. When more money moved than the recorded bill, the amount moved takes precedence for reporting. This leaves the original entry and all balances intact.
 
 For top restaurants, multiple entries for one venue on one day count as one visit. A new venue can be named on its own line in the notes, e.g. `Venue: Example Cafe`. Known names and aliases live in `src/lib/category-stats.ts`. Closed trips keep the original transfer snapshot. The current category breakdown is shown when its currency totals reconcile with the snapshot.

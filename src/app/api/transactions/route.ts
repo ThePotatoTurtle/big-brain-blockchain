@@ -7,7 +7,7 @@ import {
   validateZeroSum,
 } from "@/lib/transactions";
 import { sendExpenseNotifications } from "@/lib/email";
-import { sendDiscordNotification } from "@/lib/discord";
+import { sendDiscordNotification, type PreviousExpense } from "@/lib/discord";
 import { getTripBySlug } from "@/lib/trips";
 import { getTransactionsPage, countUncategorised, editVersion } from "@/lib/transaction-query";
 import { MAIN_EXPENSE } from "@/lib/main-expense";
@@ -17,10 +17,11 @@ import { findPossibleDuplicate, type DuplicateResponse } from "@/lib/duplicates"
 import { deleteWithSnapshot } from "@/lib/restore";
 import { isCategory } from "@/lib/categories";
 import { categoriseExpense } from "@/lib/categorise";
-import type { CreateTransactionRequest } from "@/lib/types";
+import type { CreateExpenseRequest, CreateTransactionRequest } from "@/lib/types";
+import type { Transaction } from "@/generated/prisma/client";
 
-// Allow the post-response classifier time for its retry.
-export const maxDuration = 60;
+// Allow time for the classifier's retry, then the webhook and optional chart.
+export const maxDuration = 90;
 
 type Amounts = { userId: number; amountCents: number }[];
 
@@ -91,6 +92,67 @@ function imageUrlsFrom(
   return attachments
     .filter((a) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(a.fileName))
     .map((a) => a.fileUrl);
+}
+
+async function savedImages(id: number, attachments?: CreateExpenseRequest["attachmentUrls"]) {
+  if (attachments) return imageUrlsFrom(attachments);
+  const existing = await prisma.attachment.findMany({ where: { transactionId: id } }).catch((error) => {
+    console.error("Could not load attachments for notification:", error);
+    return [];
+  });
+  return imageUrlsFrom(existing);
+}
+
+function queueExpenseNotification(
+  saved: Transaction & { lines: { id: number }[] },
+  data: CreateExpenseRequest,
+  previous?: PreviousExpense
+) {
+  after(async () => {
+    let category = saved.category;
+    // Omission allows classification. Explicit null is a deliberate clear.
+    const autoLabel = !saved.tripId && !category && data.category === undefined;
+    if (autoLabel) {
+      await categoriseExpense(saved.id, saved.updatedAt);
+    }
+    if (!process.env.DISCORD_WEBHOOK_URL) return;
+
+    if (autoLabel) {
+      // Use the winning label, including a manual correction during the call.
+      // Full edits replace the lines, so discard a superseded notification.
+      const line = saved.lines[0];
+      const current = await prisma.transaction.findUnique({
+        where: {
+          id: saved.id,
+          ...(line ? { lines: { some: { id: line.id } } } : {
+            item: saved.item, date: saved.date, totalAmountCents: saved.totalAmountCents, notes: saved.notes,
+            lines: { none: {} },
+          }),
+        },
+        select: { category: true },
+      }).catch((error) => {
+        console.error("Could not load category for notification:", error);
+        return { category: null };
+      });
+      if (!current) return;
+      category = current.category;
+    }
+
+    await sendDiscordNotification({
+      ...(previous ? { type: "edited_expense" as const, previous } : { type: "expense" as const }),
+      category,
+      date: data.date,
+      item: saved.item,
+      notes: saved.notes,
+      totalAmountCents: data.totalAmountCents,
+      payers: data.payers,
+      shares: data.shares,
+      createdById: saved.createdById,
+      imageUrls: previous ? await savedImages(saved.id, data.attachmentUrls) : imageUrlsFrom(data.attachmentUrls),
+      tripName: saved.tripId ? getTripBySlug(saved.tripId)?.name : undefined,
+      currency: saved.currency,
+    }).catch((e) => console.error("Discord expense notification error:", e));
+  });
 }
 
 export async function GET(request: NextRequest) {
@@ -256,6 +318,7 @@ export async function PUT(request: NextRequest) {
 
       return tx.transaction.update({
         where: { id },
+        include: { lines: { select: { id: true }, take: 1 } },
         data: {
           date: new Date(data.date + "T00:00:00Z"),
           type: data.type,
@@ -284,53 +347,19 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: "Entry changed during the edit. Reload and retry." }, { status: 409 });
     }
 
-    // Explicit null is a deliberate clear. An unchanged field is omitted.
-    if (saved.type === "expense" && !saved.tripId && !saved.category && data.category === undefined) {
-      after(() => categoriseExpense(saved.id, saved.updatedAt));
-    }
-
-    // Photos: use newly-uploaded ones if provided, else the entry's existing attachments.
-    const editAttachments = data.attachmentUrls
-      ? data.attachmentUrls
-      : await prisma.attachment.findMany({ where: { transactionId: id } }).catch((error) => {
-          console.error("Could not load attachments for notification:", error);
-          return [];
-        });
-    const editImageUrls = imageUrlsFrom(editAttachments);
-
-    const previousFrom = previousLines.find((l) => l.amount > 0);
-    const previousTo = previousLines.find((l) => l.amount < 0);
-    const editTripName = existing.tripId ? getTripBySlug(existing.tripId)?.name : undefined;
-    const editCurrency = data.currency ?? existing.currency;
-
-    // Send discord notification with full details
     if (data.type === "expense") {
-      await sendDiscordNotification({
-        type: "edited_expense",
-        previous:
-          existing.type === "expense"
-            ? {
-                item: existing.item,
-                currency: existing.currency,
-                date: previousDate,
-                totalAmountCents: existing.totalAmountCents,
-                notes: existing.notes,
-                payers: existing.payersJson as Amounts | null,
-                shares: existing.sharesJson as Amounts | null,
-              }
-            : undefined,
-        date: data.date,
-        item,
-        notes: data.notes ?? null,
-        totalAmountCents: data.totalAmountCents,
-        payers: data.payers,
-        shares: data.shares,
-        createdById: data.createdById,
-        imageUrls: editImageUrls,
-        tripName: editTripName,
-        currency: editCurrency,
-      }).catch((e) => console.error("Discord edit notification error:", e));
+      queueExpenseNotification(saved, data, {
+        item: existing.item,
+        currency: existing.currency,
+        date: previousDate,
+        totalAmountCents: existing.totalAmountCents,
+        notes: existing.notes,
+        payers: existing.payersJson as Amounts | null,
+        shares: existing.sharesJson as Amounts | null,
+      });
     } else if (data.type === "settlement") {
+      const previousFrom = previousLines.find((l) => l.amount > 0);
+      const previousTo = previousLines.find((l) => l.amount < 0);
       await sendDiscordNotification({
         type: "edited_settlement",
         previous: previousFrom && previousTo
@@ -350,9 +379,9 @@ export async function PUT(request: NextRequest) {
         toUserId: data.toUserId,
         amountCents: data.amountCents,
         createdById: data.createdById,
-        imageUrls: editImageUrls,
-        tripName: editTripName,
-        currency: editCurrency,
+        imageUrls: await savedImages(id, data.attachmentUrls),
+        tripName: saved.tripId ? getTripBySlug(saved.tripId)?.name : undefined,
+        currency: saved.currency,
       }).catch((e) => console.error("Discord edit notification error:", e));
     }
 
@@ -425,12 +454,9 @@ export async function POST(request: NextRequest) {
 
     if (transaction instanceof NextResponse) return transaction;
 
-    // Send notifications (must await — Vercel freezes the function after response)
-    const notifications: Promise<unknown>[] = [];
-
     // Email notifications reference the MAIN balance, so skip them for trip entries
     if (body.type === "expense" && !body.tripId) {
-      notifications.push((async () => {
+      after(async () => {
         const balanceResults = await prisma.transactionLine.groupBy({
           by: ["userId"],
           _sum: { amount: true },
@@ -456,50 +482,25 @@ export async function POST(request: NextRequest) {
 
         const creatorName = getUserById(body.createdById)?.name ?? "Someone";
         await sendExpenseNotifications(creatorName, item, chargedUsers);
-      })().catch((e) => console.error("Email notification error:", e)));
+      });
     }
 
-    const postImageUrls = imageUrlsFrom(body.attachmentUrls);
-    const postTripName = body.tripId ? getTripBySlug(body.tripId)?.name : undefined;
     if (body.type === "expense") {
-      notifications.push(
-        sendDiscordNotification({
-          type: "expense",
-          date: body.date,
-          item,
-          notes: body.notes ?? null,
-          totalAmountCents: body.totalAmountCents,
-          payers: body.payers,
-          shares: body.shares,
-          createdById: body.createdById,
-          imageUrls: postImageUrls,
-          tripName: postTripName,
-          currency: body.currency,
-        }).catch((e) => console.error("Discord notification error:", e))
-      );
+      queueExpenseNotification(transaction, body);
     } else if (body.type === "settlement") {
-      notifications.push(
-        sendDiscordNotification({
-          type: "settlement",
-          date: body.date,
-          item,
-          notes: body.notes ?? null,
-          fromUserId: body.fromUserId,
-          toUserId: body.toUserId,
-          amountCents: body.amountCents,
-          createdById: body.createdById,
-          imageUrls: postImageUrls,
-          tripName: postTripName,
-          currency: body.currency,
-        }).catch((e) => console.error("Discord notification error:", e))
-      );
-    }
-
-    await Promise.allSettled(notifications);
-
-    // Once the response is out, so nobody waits for it
-    if (transaction.type === "expense" && !transaction.tripId && !transaction.category && body.category !== null) {
-      after(() => categoriseExpense(transaction.id, transaction.updatedAt));
+      await sendDiscordNotification({
+        type: "settlement",
+        date: body.date,
+        item,
+        notes: body.notes ?? null,
+        fromUserId: body.fromUserId,
+        toUserId: body.toUserId,
+        amountCents: body.amountCents,
+        createdById: body.createdById,
+        imageUrls: imageUrlsFrom(body.attachmentUrls),
+        tripName: body.tripId ? getTripBySlug(body.tripId)?.name : undefined,
+        currency: body.currency,
+      }).catch((e) => console.error("Discord notification error:", e));
     }
 
     return NextResponse.json({ id: transaction.id }, { status: 201 });

@@ -10,6 +10,7 @@ import { deliverReviewPages } from "../src/lib/review-delivery";
 import { renderReviewSvgs } from "../src/lib/review-image";
 import { fetchTransactionWindow, filtersFromParams, filtersToQuery } from "../src/lib/transaction-filters";
 import { categoriseExpense } from "../src/lib/categorise";
+import { buildNotificationEmbed } from "../src/lib/discord";
 import { MAIN_EXPENSE } from "../src/lib/main-expense";
 import { prisma } from "../src/lib/db";
 
@@ -93,6 +94,22 @@ test("classification checks the original blank expense version before reading an
     where: { ...expected, item: entry.item, notes: entry.notes, date: entry.date, totalAmountCents: entry.totalAmountCents },
     data: { category: "Food & Restaurants" },
   }]);
+});
+
+test("Discord shows saved expense categories and omits blank labels on creates and edits", () => {
+  const data = { item: "Lunch", date: "2026-03-01", notes: null, totalAmountCents: 500, createdById: 1,
+    payers: [{ userId: 1, amountCents: 500 }], shares: [{ userId: 2, amountCents: 500 }] };
+  for (const type of ["expense", "edited_expense"] as const) {
+    const heading = type === "expense" ? "New expense" : "Edited expense";
+    const embed = (category?: string | null, tripName?: string) =>
+      buildNotificationEmbed({ ...data, type, category, tripName });
+    assert.equal(embed("Food & Restaurants").author?.name, `${heading} · Food & Restaurants`);
+    assert.equal(embed("Konbini & Vending", "Japan 2026").author?.name, `${heading} · Konbini & Vending · Japan 2026`);
+    for (const blank of [null, undefined, ""]) {
+      assert.equal(embed(blank).author?.name, heading);
+      assert.doesNotMatch(JSON.stringify(embed(blank)), /uncategori[sz]ed|category/i);
+    }
+  }
 });
 
 test("Ask filters exact categories independently of item and note words", () => {

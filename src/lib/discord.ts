@@ -18,6 +18,7 @@ interface TripContext {
 
 interface ExpenseNotification extends TripContext {
   type: "expense";
+  category?: string | null;
   date: string;
   item: string;
   notes: string | null;
@@ -95,17 +96,9 @@ export interface PreviousSettlement {
   notes: string | null;
 }
 
-interface EditedExpenseNotification extends TripContext {
+interface EditedExpenseNotification extends Omit<ExpenseNotification, "type"> {
   type: "edited_expense";
   previous?: PreviousExpense;
-  date: string;
-  item: string;
-  notes: string | null;
-  totalAmountCents: number;
-  payers: { userId: number; amountCents: number }[];
-  shares: { userId: number; amountCents: number }[];
-  createdById: number;
-  imageUrls?: string[];
 }
 
 interface EditedSettlementNotification extends TripContext {
@@ -343,12 +336,11 @@ function buildExpenseEmbed(
 
   const what = isRebate ? "rebate" : "expense";
   const changes = edited && data.previous ? expenseChanges(data.previous, data) : [];
+  const heading = [edited ? `Edited ${what}` : `New ${what}`, receipt.items.length && "receipt", data.category]
+    .filter(Boolean).join(" · ");
 
   return {
-    author: label(
-      `${edited ? `Edited ${what}` : `New ${what}`}${receipt.items.length ? " · receipt" : ""}`,
-      data.tripName
-    ),
+    author: label(heading, data.tripName),
     title: escFit(data.item, 256),
     description: `**${moneySigned(data.totalAmountCents, data.currency)}** ${
       isRebate ? "rebated by" : "paid by"
