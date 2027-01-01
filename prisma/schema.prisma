@@ -64,6 +64,15 @@ model TripMeta {
   transferredAt DateTime?
 }
 
+// Private, short-lived /expense previews. No impact on ledger balances.
+model DiscordDraft {
+  id        String   @id
+  owner     String
+  version   Int      @default(1)
+  data      Json
+  expiresAt DateTime
+}
+
 model TransactionLine {
   id            Int         @id @default(autoincrement())
   transactionId Int

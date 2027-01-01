@@ -5,13 +5,13 @@ import { centsToDisplay } from "@/lib/utils";
 import type { CreateTransactionRequest } from "@/lib/types";
 
 /** An existing entry that a new one looks like a copy of. */
-export interface PossibleDuplicate {
+export type PossibleDuplicate = {
   id: number;
   item: string;
   date: string; // YYYY-MM-DD
   amount: string; // formatted in the entry's currency
   payer: string; // who paid, e.g. "Sam" or "Sam and Alex"
-}
+};
 
 /** Sent back (with status 409) instead of saving, until the form confirms. */
 export interface DuplicateResponse {

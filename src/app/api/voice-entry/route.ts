@@ -1,11 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import Anthropic from "@anthropic-ai/sdk";
 import { todayString } from "@/lib/utils";
-import { buildVoiceSystemPrompt, VOICE_ENTRY_JSON_SCHEMA } from "@/lib/voice/prompt";
+import { parseEntryText } from "@/lib/voice/parse";
 import {
   hasSpeakerRef,
   needsPayerChoice,
-  type VoiceParsedEntry,
   type VoiceEntryResponse,
 } from "@/lib/voice/schema";
 
@@ -201,54 +200,10 @@ export async function POST(request: NextRequest) {
 
   // ---------- 2. Parse ----------
   try {
-    const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
-    const today = speakersToday(formData.get("today"));
-
-    const message = await client.messages.create({
-      model: "claude-sonnet-5-6",
-      max_tokens: 4096,
-      // The system prompt is long and byte-identical across calls except for
-      // the date, so it caches cleanly and costs ~nothing after the first call.
-      system: [
-        {
-          type: "text",
-          text: buildVoiceSystemPrompt(today),
-          cache_control: { type: "ephemeral" },
-        },
-      ],
-      // Adaptive thinking at low effort: this is bounded extraction and the
-      // user is waiting on it.
-      thinking: { type: "adaptive" },
-      output_config: {
-        effort: "low",
-        format: { type: "json_schema", schema: VOICE_ENTRY_JSON_SCHEMA },
-      },
-      messages: [
-        {
-          role: "user",
-          content: `Parse this dictated entry:\n\n"""${transcript}"""`,
-        },
-      ],
-    });
-
-    if (message.stop_reason !== "end_turn") {
-      return NextResponse.json(
-        { error: "Could not process that recording" },
-        { status: 422 }
-      );
+    const parsed = await parseEntryText(transcript, speakersToday(formData.get("today")));
+    if (!parsed) {
+      return NextResponse.json({ error: "Could not understand the recording", transcript }, { status: 422 });
     }
-
-    const textBlock = message.content.find((b) => b.type === "text");
-    if (!textBlock || textBlock.type !== "text") {
-      return NextResponse.json(
-        { error: "Could not understand the recording", transcript },
-        { status: 422 }
-      );
-    }
-
-    // Structured outputs guarantee schema-valid JSON, so no regex extraction.
-    const parsed = JSON.parse(textBlock.text) as VoiceParsedEntry;
-
     const response: VoiceEntryResponse = {
       transcript,
       parsed,
